@@ -10,8 +10,10 @@ Provides unified management for:
 from __future__ import annotations
 
 import glob
+import logging
 import os
 import socket
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -21,10 +23,21 @@ import pandas as pd
 
 from .config import resolve_supabase_credentials
 
+logger = logging.getLogger("srtpl.supabase")
+
 ROOT = Path(__file__).resolve().parents[2]
 # Load .env from root directory if present
 load_dotenv(ROOT / ".env")
 load_dotenv()
+
+_CLIENT_LOCK = threading.RLock()
+_SUPABASE_CLIENT_POOL: dict[tuple[str, str], Any] = {}
+
+
+def invalidate_supabase_client_pool() -> None:
+    """Clear pooled Supabase client instances (e.g., after rotating keys)."""
+    with _CLIENT_LOCK:
+        _SUPABASE_CLIENT_POOL.clear()
 
 
 def get_network_info(port: int = 8501) -> dict[str, str]:
@@ -52,19 +65,26 @@ def get_network_info(port: int = 8501) -> dict[str, str]:
 
 
 def get_supabase_client():
-    """Retrieve an authenticated Supabase client if configured, else None."""
+    """Retrieve a pooled, thread-safe authenticated Supabase client if configured, else None."""
     url, key = resolve_supabase_credentials(ROOT)
     if not url or not key:
         return None
-    try:
-        from supabase import create_client, ClientOptions
-        return create_client(url, key, options=ClientOptions(postgrest_client_timeout=15.0))
-    except Exception:
+    cache_key = (url, key)
+    with _CLIENT_LOCK:
+        existing = _SUPABASE_CLIENT_POOL.get(cache_key)
+        if existing is not None:
+            return existing
         try:
-            from supabase import create_client
-            return create_client(url, key)
+            from supabase import create_client, ClientOptions
+            client = create_client(url, key, options=ClientOptions(postgrest_client_timeout=15.0))
         except Exception:
-            return None
+            try:
+                from supabase import create_client
+                client = create_client(url, key)
+            except Exception:
+                return None
+        _SUPABASE_CLIENT_POOL[cache_key] = client
+        return client
 
 
 def _classify_supabase_error(exc: Exception) -> tuple[str, str]:
@@ -371,6 +391,12 @@ def inject_master_and_sample_data(progress_callback: Callable[[str, float], None
     except Exception:
         pass
 
+    try:
+        from core.db_sync import invalidate_db_caches
+        invalidate_db_caches()
+    except Exception:
+        pass
+
     # 5. Raw JUNO Meter Readings (Sample intervals)
     if progress_callback:
         progress_callback("Ingesting raw JUNO meter readings...", 0.85)
@@ -487,6 +513,12 @@ def remove_all_database_data() -> dict[str, Any]:
                     except Exception:
                         pass
             summary["cloud_wiped"] = True
+
+    try:
+        from core.db_sync import invalidate_db_caches
+        invalidate_db_caches()
+    except Exception:
+        pass
 
     return summary
 

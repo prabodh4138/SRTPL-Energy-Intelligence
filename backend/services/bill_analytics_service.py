@@ -6,6 +6,7 @@ payment-mode, consumer-ranking, and risk-watchlist metrics directly from Supabas
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import os
 import re
@@ -21,6 +22,7 @@ if APP_DIR not in sys.path:
 from core.db_sync import (
     _clean_kpi_num,
     get_all_consumer_accounts,
+    get_all_payment_receipts,
     get_audit_events,
     get_bill_review_queue,
     get_budget_vs_actual,
@@ -30,6 +32,7 @@ from core.db_sync import (
     get_rebate_performance,
     get_receipt_reconciliation,
     get_rejected_bills_bucket,
+    invalidate_db_caches,
 )
 
 MONTH_MAP = {
@@ -141,29 +144,49 @@ def compute_comprehensive_bill_analytics(
     bill_month: str = "ALL",
     consumer_scope: str = "ALL",
     payment_status: str = "ALL",
+    refresh: bool = False,
 ) -> dict[str, Any]:
     """Build complete analytics payload across all Energy Bill and Payment Receipt datasets."""
-    bills_all = get_official_bill_register()
+    if refresh:
+        invalidate_db_caches()
+
+    # Fetch the 8 independent base datasets in parallel once (eliminating duplicate DB calls)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        f_bills = executor.submit(get_official_bill_register)
+        f_receipts = executor.submit(get_all_payment_receipts)
+        f_consumers = executor.submit(get_all_consumer_accounts)
+        f_review = executor.submit(get_bill_review_queue)
+        f_rejected = executor.submit(get_rejected_bills_bucket)
+        f_budget = executor.submit(get_budget_vs_actual)
+        f_rebate = executor.submit(get_rebate_performance)
+        f_audit = executor.submit(get_audit_events)
+
+        bills_all = f_bills.result()
+        receipts_raw = f_receipts.result()
+        consumers_df = f_consumers.result()
+        review_df = f_review.result()
+        rejected_df = f_rejected.result()
+        budget_df = f_budget.result()
+        rebate_df = f_rebate.result()
+        audit_df = f_audit.result()
+
+    # Derive merged reconciliation, receipt reconciliation, and month-wise clearance reusing cached base datasets
     merged_df = get_merged_bill_receipt_reconciliation()
-    receipts_df = get_receipt_reconciliation()
-    consumers_df = get_all_consumer_accounts()
-    review_df = get_bill_review_queue()
-    rejected_df = get_rejected_bills_bucket()
-    budget_df = get_budget_vs_actual()
-    rebate_df = get_rebate_performance()
+    receipts_df = get_receipt_reconciliation(receipts_df=receipts_raw)
     monthwise_list = get_month_wise_bill_clearance_summary()
     monthwise_df = pd.DataFrame(monthwise_list) if isinstance(monthwise_list, list) else monthwise_list
-    audit_df = get_audit_events()
 
-    # Enrich official bill rows with receipt-matched payment & rebate evaluations (by bill_number)
+    # Enrich official bill rows with receipt-matched payment & rebate evaluations (single-pass lookup)
     if not bills_all.empty and not merged_df.empty and "bill_number" in merged_df.columns:
         recon_by_bill: dict[str, dict[str, Any]] = {}
-        for _, mrow in merged_df.iterrows():
+        for mrow in merged_df.to_dict(orient="records"):
             bno = str(mrow.get("bill_number") or "").strip()
             if bno and bno not in ("—", "-", "?"):
-                recon_by_bill[bno] = mrow.to_dict()
-        if recon_by_bill:
+                recon_by_bill[bno] = mrow
+        if recon_by_bill and "bill_number" in bills_all.columns:
             bills_all = bills_all.copy()
+            bnos = bills_all["bill_number"].astype(str).str.strip().tolist()
+            matched_rows = [recon_by_bill.get(bno) for bno in bnos]
             for col in (
                 "amount_paid",
                 "outstanding_balance",
@@ -177,10 +200,11 @@ def compute_comprehensive_bill_analytics(
                 "company_loss_rs",
                 "rebate_status",
             ):
-                bills_all[col] = bills_all.apply(
-                    lambda r, c=col: recon_by_bill.get(str(r.get("bill_number") or "").strip(), {}).get(c, r.get(c)),
-                    axis=1,
-                )
+                existing_vals = bills_all[col].tolist() if col in bills_all.columns else [None] * len(bnos)
+                bills_all[col] = [
+                    m.get(col, existing_vals[i]) if m is not None else existing_vals[i]
+                    for i, m in enumerate(matched_rows)
+                ]
 
     # Available filter options before filtering
     available_months = sorted(

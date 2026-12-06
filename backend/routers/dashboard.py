@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from fastapi import APIRouter
 import sys
 import os
@@ -11,11 +12,8 @@ if APP_DIR not in sys.path:
 
 from core.db_sync import (
     get_unified_billing_kpi_dataset,
-    get_all_consumer_accounts,
     get_bill_review_queue,
     get_audit_events,
-    get_budget_vs_actual,
-    _clean_kpi_num,
 )
 
 router = APIRouter(prefix="/api/dashboard", tags=["Dashboard"])
@@ -27,7 +25,13 @@ def get_dashboard_summary(
     bill_month: str = "ALL",
     bill_type: str = "ALL",
 ) -> dict[str, Any]:
-    raw_df = get_unified_billing_kpi_dataset()
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        f_raw = executor.submit(get_unified_billing_kpi_dataset)
+        f_rev = executor.submit(get_bill_review_queue)
+        f_aud = executor.submit(get_audit_events)
+        raw_df = f_raw.result()
+        review_queue_df = f_rev.result()
+        audit_events_df = f_aud.result()
 
     filtered_df = raw_df.copy() if not raw_df.empty else pd.DataFrame()
     if not filtered_df.empty:
@@ -37,10 +41,6 @@ def get_dashboard_summary(
             filtered_df = filtered_df[filtered_df["bill_month"] == bill_month]
         if bill_type != "ALL" and "bill_type" in filtered_df.columns:
             filtered_df = filtered_df[filtered_df["bill_type"] == bill_type]
-
-    review_queue_df = get_bill_review_queue()
-    audit_events_df = get_audit_events()
-    budget_df = get_budget_vs_actual()
 
     official_posted = (
         filtered_df[

@@ -3,12 +3,15 @@ Router for Energy Bill & Receipts Analytics Dashboard and Monthly Budgets CRUD.
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+
+logger = logging.getLogger("srtpl.bill_analytics")
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "active_app"))
 if APP_DIR not in sys.path:
@@ -18,7 +21,7 @@ from backend.services.bill_analytics_service import (
     _clean_records,
     compute_comprehensive_bill_analytics,
 )
-from core.db_sync import get_audit_events, log_audit_event
+from core.db_sync import get_audit_events, invalidate_db_caches, log_audit_event
 from core.supabase_manager import get_supabase_client
 
 router = APIRouter(prefix="/api/bills", tags=["Bill Analytics & Budgets"])
@@ -39,6 +42,7 @@ def get_bills_analytics(
     bill_month: str = "ALL",
     consumer_scope: str = "ALL",
     payment_status: str = "ALL",
+    refresh: bool = False,
 ) -> dict[str, Any]:
     """Comprehensive live Energy Bill & Payment Receipt Analytics Dashboard payload."""
     return compute_comprehensive_bill_analytics(
@@ -47,6 +51,7 @@ def get_bills_analytics(
         bill_month=bill_month,
         consumer_scope=consumer_scope,
         payment_status=payment_status,
+        refresh=refresh,
     )
 
 
@@ -67,7 +72,8 @@ def list_monthly_budgets() -> dict[str, Any]:
         rows = res.data or []
         return {"count": len(rows), "budgets": rows}
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to load budgets: {exc}") from exc
+        logger.exception("Failed to load monthly budgets")
+        raise HTTPException(status_code=500, detail="Failed to load budgets from database.") from exc
 
 
 @router.post("/budgets")
@@ -97,6 +103,7 @@ def upsert_monthly_budget(payload: BudgetUpsertPayload) -> dict[str, Any]:
             .execute()
         )
         saved = res.data[0] if res.data else record
+        invalidate_db_caches("budgets")
         log_audit_event(
             "BUDGET_SAVED",
             f"Saved budget ₹{record['budget_amount']:,.2f} for {record['toll_plaza_id']} ({record['bill_type']}) · {bill_month}",
@@ -106,7 +113,8 @@ def upsert_monthly_budget(payload: BudgetUpsertPayload) -> dict[str, Any]:
         )
         return {"status": "SAVED", "budget": saved}
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to save budget: {exc}") from exc
+        logger.exception("Failed to save monthly budget")
+        raise HTTPException(status_code=500, detail="Failed to save budget in database.") from exc
 
 
 @router.delete("/budgets/{budget_id}")
@@ -117,10 +125,12 @@ def delete_monthly_budget(budget_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="Supabase connection unavailable.")
     try:
         client.table("monthly_budgets").delete().eq("budget_id", budget_id).execute()
+        invalidate_db_caches("budgets")
         log_audit_event("BUDGET_DELETED", f"Deleted budget {budget_id}", "BUDGET", budget_id, "DELETED")
         return {"status": "DELETED", "budget_id": budget_id}
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to delete budget: {exc}") from exc
+        logger.exception("Failed to delete monthly budget %s", budget_id)
+        raise HTTPException(status_code=500, detail="Failed to delete budget from database.") from exc
 
 
 @router.get("/audit-log")

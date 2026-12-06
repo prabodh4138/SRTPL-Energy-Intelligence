@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import sys
 import time
@@ -6,6 +7,9 @@ import json
 import asyncio
 from typing import Any
 from concurrent.futures import ThreadPoolExecutor
+
+logger = logging.getLogger("srtpl.bills")
+MAX_UPLOAD_TOTAL_BYTES = 50 * 1024 * 1024  # 50 MB memory safety cap per request
 import pdfplumber
 import pandas as pd
 from fastapi import APIRouter, File, UploadFile, HTTPException
@@ -48,6 +52,7 @@ from core.db_sync import (
     restore_rejected_bill,
     delete_rejected_bill,
     save_rejected_bill,
+    invalidate_db_caches,
     log_audit_event,
     _clean_kpi_num,
 )
@@ -397,10 +402,14 @@ async def upload_and_process_bills(files: list[UploadFile] = File(...)):
         raise HTTPException(status_code=400, detail="No files provided.")
 
     wrapped_files = []
+    total_upload_bytes = 0
     for f in files:
         if hasattr(f.file, "seek"):
             f.file.seek(0)
         content = f.file.read() if hasattr(f.file, "read") else await f.read()
+        total_upload_bytes += len(content or b"")
+        if total_upload_bytes > MAX_UPLOAD_TOTAL_BYTES:
+            raise HTTPException(status_code=413, detail="Upload exceeds 50 MB per-batch limit.")
         b_io = io.BytesIO(content)
         b_io.name = f.filename
         wrapped_files.append(b_io)
@@ -410,9 +419,12 @@ async def upload_and_process_bills(files: list[UploadFile] = File(...)):
         if not unpacked_items:
             return {"processed": 0, "candidates": []}
 
-        # Pre-fetch existing database identifiers for instant O(1) duplicate rejection
-        existing_bills = get_existing_bill_numbers()
-        existing_receipts = get_existing_receipt_numbers()
+        # Pre-fetch existing database identifiers in parallel for instant O(1) duplicate rejection
+        with ThreadPoolExecutor(max_workers=2) as pre_exec:
+            f_eb = pre_exec.submit(get_existing_bill_numbers)
+            f_er = pre_exec.submit(get_existing_receipt_numbers)
+            existing_bills = f_eb.result()
+            existing_receipts = f_er.result()
 
         seen_bills_in_batch: set[str] = set()
         seen_receipts_in_batch: set[str] = set()
@@ -460,10 +472,14 @@ async def upload_and_process_bills_stream(files: list[UploadFile] = File(...)):
         raise HTTPException(status_code=400, detail="No files provided.")
 
     wrapped_files = []
+    total_upload_bytes = 0
     for f in files:
         if hasattr(f.file, "seek"):
             f.file.seek(0)
         content = f.file.read() if hasattr(f.file, "read") else await f.read()
+        total_upload_bytes += len(content or b"")
+        if total_upload_bytes > MAX_UPLOAD_TOTAL_BYTES:
+            raise HTTPException(status_code=413, detail="Upload exceeds 50 MB per-batch limit.")
         b_io = io.BytesIO(content)
         b_io.name = f.filename
         wrapped_files.append(b_io)
@@ -473,7 +489,7 @@ async def upload_and_process_bills_stream(files: list[UploadFile] = File(...)):
             unpacked_items = extract_pdfs_from_inputs(wrapped_files)
             total_count = len(unpacked_items)
 
-            if total_count == 0:
+            if total_upload_bytes == 0 or total_count == 0:
                 yield json.dumps({
                     "type": "complete",
                     "total": 0,
@@ -491,8 +507,11 @@ async def upload_and_process_bills_stream(files: list[UploadFile] = File(...)):
                 "message": f"Found {total_count} documents to extract.",
             }) + "\n"
 
-            existing_bills = get_existing_bill_numbers()
-            existing_receipts = get_existing_receipt_numbers()
+            with ThreadPoolExecutor(max_workers=2) as pre_exec:
+                f_eb = pre_exec.submit(get_existing_bill_numbers)
+                f_er = pre_exec.submit(get_existing_receipt_numbers)
+                existing_bills = f_eb.result()
+                existing_receipts = f_er.result()
 
             seen_bills_in_batch: set[str] = set()
             seen_receipts_in_batch: set[str] = set()
@@ -647,6 +666,7 @@ def allocate_receipt(payload: AllocateReceiptPayload):
                 "bill_month": bill_month or "UNKNOWN",
                 "allocated_amount": float(payload.allocation_amount),
             }).execute()
+            invalidate_db_caches("receipts")
             log_audit_event(
                 "RECEIPT_ALLOCATED",
                 f"Receipt {payload.receipt_no} allocated ₹{payload.allocation_amount:,.2f} to Bill {payload.bill_number}",
@@ -661,7 +681,8 @@ def allocate_receipt(payload: AllocateReceiptPayload):
                 "allocated_amount": payload.allocation_amount,
             }
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to allocate receipt: {exc}") from exc
+            logger.exception("Failed to allocate receipt %s", payload.receipt_no)
+            raise HTTPException(status_code=500, detail="Failed to allocate receipt in database.") from exc
 
     res = allocate_receipt_to_bill(
         payload.receipt_no,
@@ -857,10 +878,12 @@ def create_bill_record(payload: BillCrudPayload):
             res = client.table("energy_bills").insert(record).execute()
             saved = res.data[0] if res.data else record
             _IN_MEMORY_UPLOADED_BILLS[bill_no] = saved
+            invalidate_db_caches("bills")
             log_audit_event("BILL_CREATED", f"Added Bill #{bill_no} (A/C {record['consumer_account_no']}, ₹{record['total_amount_payable']:,.2f})", "BILL", bill_no, "CREATED")
             return {"status": "CREATED", "bill_number": bill_no, "cloud_synced": True, "bill": saved}
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to insert bill in Supabase: {exc}") from exc
+            logger.exception("Failed to insert bill %s", bill_no)
+            raise HTTPException(status_code=500, detail="Failed to insert bill in Supabase.") from exc
 
     res = save_energy_bill(record, prevent_duplicates=True)
     return {"status": "CREATED", "bill_number": bill_no, "cloud_synced": False, "bill": res}
@@ -884,10 +907,12 @@ def bulk_delete_bills(payload: BulkBillDeletePayload):
             res = client.table("energy_bills").delete().in_("bill_number", targets).execute()
             deleted = len(res.data) if res.data else len(targets)
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed bulk delete in Supabase: {exc}") from exc
+            logger.exception("Failed bulk delete of %d bills", len(targets))
+            raise HTTPException(status_code=500, detail="Failed bulk delete in Supabase.") from exc
 
     for bno in targets:
         _IN_MEMORY_UPLOADED_BILLS.pop(bno, None)
+    invalidate_db_caches("bills")
     log_audit_event("BILLS_BULK_DELETED", f"Deleted {len(targets)} bills: {', '.join(targets[:5])}", "BILL", "BULK", "DELETED")
     return {"status": "DELETED", "deleted_count": deleted, "bill_numbers": targets}
 
@@ -946,10 +971,12 @@ def update_bill_record(bill_number: str, payload: BillCrudPayload):
             upd = client.table("energy_bills").update(record).eq("bill_number", bill_number).execute()
             saved = upd.data[0] if upd.data else record
             _IN_MEMORY_UPLOADED_BILLS[bill_number] = saved
+            invalidate_db_caches("bills")
             log_audit_event("BILL_UPDATED", f"Modified Bill #{bill_number} ({payload.edit_notes or 'CRUD edit'})", "BILL", bill_number, "UPDATED")
             return {"status": "UPDATED", "bill_number": bill_number, "cloud_synced": True, "bill": saved}
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to update bill in Supabase: {exc}") from exc
+            logger.exception("Failed to update bill %s", bill_number)
+            raise HTTPException(status_code=500, detail="Failed to update bill in Supabase.") from exc
 
     return update_energy_bill(bill_number, merged, edited_by=payload.edited_by, edit_notes=payload.edit_notes)
 
@@ -970,9 +997,11 @@ def delete_bill_record(bill_number: str):
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to delete bill: {exc}") from exc
+            logger.exception("Failed to delete bill %s", bill_number)
+            raise HTTPException(status_code=500, detail="Failed to delete bill from Supabase.") from exc
 
     delete_energy_bill(bill_number)
+    invalidate_db_caches("bills")
     log_audit_event("BILL_DELETED", f"Deleted Bill #{bill_number} permanently", "BILL", bill_number, "DELETED")
     return {"status": "DELETED", "bill_number": bill_number, "cloud_synced": bool(client)}
 
@@ -1012,10 +1041,12 @@ def create_receipt_record(payload: ReceiptCrudPayload):
             ins = client.table("payment_receipts").insert(record).execute()
             saved = ins.data[0] if ins.data else record
             _IN_MEMORY_PAYMENT_RECEIPTS[r_no] = saved
+            invalidate_db_caches("receipts", "bills")
             log_audit_event("RECEIPT_CREATED", f"Added Receipt #{r_no} (₹{record['amount_paid']:,.2f}, A/C {record['consumer_no']})", "RECEIPT", r_no, "CREATED")
             return {"status": "CREATED", "receipt_no": r_no, "cloud_synced": True, "receipt": saved}
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to save receipt in Supabase: {exc}") from exc
+            logger.exception("Failed to create receipt %s", r_no)
+            raise HTTPException(status_code=500, detail="Failed to save receipt in Supabase.") from exc
 
     save_payment_receipt(record, prevent_duplicates=True)
     return {"status": "CREATED", "receipt_no": r_no, "cloud_synced": False, "receipt": record}
@@ -1045,12 +1076,14 @@ def update_receipt_record(receipt_no: str, payload: ReceiptCrudPayload):
                 raise HTTPException(status_code=404, detail=f"Receipt #{receipt_no} not found.")
             saved = upd.data[0]
             _IN_MEMORY_PAYMENT_RECEIPTS[receipt_no] = saved
+            invalidate_db_caches("receipts", "bills")
             log_audit_event("RECEIPT_UPDATED", f"Updated Receipt #{receipt_no}", "RECEIPT", receipt_no, "UPDATED")
             return {"status": "UPDATED", "receipt_no": receipt_no, "cloud_synced": True, "receipt": saved}
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to update receipt: {exc}") from exc
+            logger.exception("Failed to update receipt %s", receipt_no)
+            raise HTTPException(status_code=500, detail="Failed to update receipt in Supabase.") from exc
 
     raise HTTPException(status_code=503, detail="Supabase connection unavailable.")
 
@@ -1067,9 +1100,11 @@ def delete_receipt_record(receipt_no: str):
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to delete receipt: {exc}") from exc
+            logger.exception("Failed to delete receipt %s", receipt_no)
+            raise HTTPException(status_code=500, detail="Failed to delete receipt in Supabase.") from exc
 
     _IN_MEMORY_PAYMENT_RECEIPTS.pop(receipt_no, None)
+    invalidate_db_caches("receipts", "bills")
     log_audit_event("RECEIPT_DELETED", f"Deleted Receipt #{receipt_no}", "RECEIPT", receipt_no, "DELETED")
     return {"status": "DELETED", "receipt_no": receipt_no, "cloud_synced": bool(client)}
 
@@ -1085,7 +1120,8 @@ def list_receipt_allocations():
         rows = res.data or []
         return {"count": len(rows), "allocations": rows}
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to list allocations: {exc}") from exc
+        logger.exception("Failed to list receipt allocations")
+        raise HTTPException(status_code=500, detail="Failed to list allocations from Supabase.") from exc
 
 
 @router.delete("/allocations/{allocation_id}")
@@ -1096,7 +1132,9 @@ def delete_receipt_allocation(allocation_id: str):
         raise HTTPException(status_code=503, detail="Supabase connection unavailable.")
     try:
         client.table("receipt_allocations").delete().eq("allocation_id", allocation_id).execute()
+        invalidate_db_caches("receipts")
         log_audit_event("ALLOCATION_DELETED", f"Deleted receipt allocation {allocation_id}", "ALLOCATION", allocation_id, "DELETED")
         return {"status": "DELETED", "allocation_id": allocation_id}
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to delete allocation: {exc}") from exc
+        logger.exception("Failed to delete allocation %s", allocation_id)
+        raise HTTPException(status_code=500, detail="Failed to delete allocation from Supabase.") from exc

@@ -12,7 +12,13 @@ from __future__ import annotations
 
 
 
+import threading
+
 import time
+
+import unittest.mock as _umock
+
+from concurrent.futures import ThreadPoolExecutor
 
 from datetime import datetime, timezone
 
@@ -66,6 +72,106 @@ _IN_MEMORY_REJECTED_BILLS: dict[str, dict[str, Any]] = {}
 _IN_MEMORY_PAYMENT_RECEIPTS: dict[str, dict[str, Any]] = {}
 
 
+# ---------------------------------------------------------------------------
+# THREAD-SAFE SHORT-TTL READ CACHE + SINGLEFLIGHT DEDUPLICATION
+# ---------------------------------------------------------------------------
+
+_DEFAULT_READ_CACHE_TTL = 20.0
+_MISSING_RELATION_TTL = 300.0
+_CACHE_LOCK = threading.RLock()
+_KEY_LOCKS: dict[str, threading.Lock] = {}
+_DF_CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
+_KEY_VERSIONS: dict[str, int] = {}
+_MISSING_RELATIONS: dict[str, float] = {}
+
+_DOMAIN_CACHE_KEYS: dict[str, tuple[str, ...]] = {
+    "plazas": ("plazas",),
+    "assets": ("assets",),
+    "consumers": ("consumers", "unified_kpi", "official_register", "merged_reconciliation", "monthwise_clearance"),
+    "bills": ("energy_bills", "provisional_bills", "official_register", "unified_kpi", "merged_reconciliation", "monthwise_clearance", "budget_vs_actual", "rebate_performance"),
+    "receipts": ("payment_receipts", "receipt_recon", "unified_kpi", "merged_reconciliation", "monthwise_clearance"),
+    "review_queue": ("review_queue",),
+    "rejected_bucket": ("rejected_bucket",),
+    "budgets": ("budget_vs_actual",),
+    "audit_events": ("audit_events",),
+}
+
+
+def _is_cacheable_client(client: Any) -> bool:
+    """Only cache real Supabase clients so unit-test mocks always execute deterministically."""
+    if client is None or isinstance(client, _umock.Base):
+        return False
+    return "Mock" not in type(client).__name__
+
+
+def invalidate_db_caches(*domains: str) -> None:
+    """Immediately invalidate cached DataFrames after any write or explicit refresh."""
+    with _CACHE_LOCK:
+        if not domains or "*" in domains or "all" in domains:
+            targets = set(_DF_CACHE.keys()) | {k for ks in _DOMAIN_CACHE_KEYS.values() for k in ks}
+        else:
+            targets = set()
+            for d in domains:
+                targets.update(_DOMAIN_CACHE_KEYS.get(d, (d,)))
+        for k in targets:
+            _DF_CACHE.pop(k, None)
+            _KEY_VERSIONS[k] = _KEY_VERSIONS.get(k, 0) + 1
+        if not domains or "*" in domains or "all" in domains:
+            _MISSING_RELATIONS.clear()
+
+
+def _is_relation_missing(relation: str, client: Any) -> bool:
+    if not _is_cacheable_client(client):
+        return False
+    with _CACHE_LOCK:
+        exp = _MISSING_RELATIONS.get(relation)
+        if exp is None:
+            return False
+        if time.monotonic() < exp:
+            return True
+        _MISSING_RELATIONS.pop(relation, None)
+        return False
+
+
+def _note_relation_error(relation: str, exc: Exception, client: Any) -> None:
+    if not _is_cacheable_client(client):
+        return
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("pgrst205", "pgrst106", "42p01", "does not exist", "could not find the table")):
+        with _CACHE_LOCK:
+            _MISSING_RELATIONS[relation] = time.monotonic() + _MISSING_RELATION_TTL
+
+
+def _cached_df_call(cache_key: str, client: Any, loader: Any, ttl: float = _DEFAULT_READ_CACHE_TTL) -> pd.DataFrame:
+    if not _is_cacheable_client(client):
+        return loader()
+
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _DF_CACHE.get(cache_key)
+        if cached and now < cached[0]:
+            return cached[1].copy()
+        lock = _KEY_LOCKS.get(cache_key)
+        if lock is None:
+            lock = threading.Lock()
+            _KEY_LOCKS[cache_key] = lock
+
+    with lock:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _DF_CACHE.get(cache_key)
+            if cached and now < cached[0]:
+                return cached[1].copy()
+            start_ver = _KEY_VERSIONS.get(cache_key, 0)
+
+        df = loader()
+        if isinstance(df, pd.DataFrame):
+            with _CACHE_LOCK:
+                if _KEY_VERSIONS.get(cache_key, 0) == start_ver:
+                    _DF_CACHE[cache_key] = (time.monotonic() + ttl, df.copy())
+        return df
+
+
 
 # ---------------------------------------------------------------------------
 
@@ -94,6 +200,25 @@ def get_all_plazas() -> pd.DataFrame:
     """Fetch plazas from Supabase if connected, else from session state / defaults."""
 
     client = get_supabase_client()
+
+    if _is_cacheable_client(client):
+        def _load_plazas() -> pd.DataFrame:
+            if not _is_relation_missing("public.plaza", client):
+                try:
+                    res = client.table("plaza").select("*").order("plaza_id").execute()
+                    if res.data:
+                        return pd.DataFrame(res.data)
+                except Exception as exc:
+                    _note_relation_error("public.plaza", exc, client)
+            if not _is_relation_missing("energy_master.plaza", client):
+                try:
+                    res = client.schema("energy_master").table("plaza").select("*").order("plaza_id").execute()
+                    if res.data:
+                        return pd.DataFrame(res.data)
+                except Exception as exc:
+                    _note_relation_error("energy_master.plaza", exc, client)
+            return pd.DataFrame(DEFAULT_PLAZAS)
+        return _cached_df_call("plazas", client, _load_plazas, ttl=60.0)
 
     if client:
 
@@ -191,7 +316,7 @@ def save_plaza(plaza_id: str, plaza_name: str, location: str, is_active: bool = 
 
     st.session_state["custom_plazas"] = sorted(existing, key=lambda x: x["plaza_id"])
 
-
+    invalidate_db_caches("plazas")
 
     return {"status": "SUCCESS", "cloud_synced": cloud_synced, "payload": payload}
 
@@ -242,6 +367,8 @@ def delete_plaza(plaza_id: str) -> dict[str, Any]:
         ]
 
 
+
+    invalidate_db_caches("plazas")
 
     return {"status": "DELETED", "cloud_synced": cloud_deleted, "plaza_id": target_id}
 
@@ -463,7 +590,7 @@ def save_asset(
 
     st.session_state["custom_assets"] = sorted(existing, key=lambda x: x["asset_id"])
 
-
+    invalidate_db_caches("assets")
 
     return {"status": "SUCCESS", "cloud_synced": cloud_synced, "payload": payload}
 
@@ -514,6 +641,8 @@ def delete_asset(asset_id: str) -> dict[str, Any]:
         ]
 
 
+
+    invalidate_db_caches("assets")
 
     return {"status": "DELETED", "cloud_synced": cloud_deleted, "asset_id": target_id}
 
@@ -1857,6 +1986,28 @@ def get_all_consumer_accounts() -> pd.DataFrame:
 
     client = get_supabase_client()
 
+    if _is_cacheable_client(client):
+        def _load_consumers() -> pd.DataFrame:
+            if not _is_relation_missing("energy_master.consumer_account", client):
+                try:
+                    res = client.schema("energy_master").table("consumer_account").select("*").order("consumer_account_no").execute()
+                    if res.data:
+                        return pd.DataFrame(res.data)
+                except Exception as exc:
+                    _note_relation_error("energy_master.consumer_account", exc, client)
+            for tbl in ("consumer_account", "energy_consumer_master"):
+                rel = f"public.{tbl}"
+                if _is_relation_missing(rel, client):
+                    continue
+                try:
+                    res = client.table(tbl).select("*").order("consumer_account_no").execute()
+                    if res.data:
+                        return pd.DataFrame(res.data)
+                except Exception as exc:
+                    _note_relation_error(rel, exc, client)
+            return pd.DataFrame([dict(c) for c in DEFAULT_CONSUMER_ACCOUNTS])
+        return _cached_df_call("consumers", client, _load_consumers, ttl=30.0)
+
     if client:
 
         # Schema energy_master is primary authority for consumer_account
@@ -2033,6 +2184,8 @@ def save_consumer_account(record: dict[str, Any]) -> dict[str, Any]:
 
 
 
+    invalidate_db_caches("consumers")
+
     return {"status": "SUCCESS", "cloud_synced": cloud_synced, "payload": payload, "cloud_error": cloud_error}
 
 
@@ -2110,6 +2263,8 @@ def delete_consumer_account(consumer_account_no: str) -> dict[str, Any]:
         pass
 
 
+
+    invalidate_db_caches("consumers")
 
     return {"status": "DELETED", "cloud_synced": cloud_deleted, "consumer_account_no": target_ac}
 
@@ -3006,6 +3161,8 @@ def save_energy_bill(raw_bill: dict[str, Any], verifier_result: dict[str, Any] |
 
 
 
+    invalidate_db_caches("bills")
+
     return {
 
         "status": "SUCCESS" if cloud_saved or not client else "ERROR",
@@ -3019,9 +3176,6 @@ def save_energy_bill(raw_bill: dict[str, Any], verifier_result: dict[str, Any] |
         "payload": payload,
 
     }
-
-
-
 
 
 def get_existing_bill_numbers() -> set[str]:
@@ -3178,6 +3332,8 @@ def batch_save_energy_bills(
 
 
 
+    invalidate_db_caches("bills")
+
     return {
 
         "status": "SUCCESS" if (cloud_saved or not client) else "ERROR",
@@ -3193,9 +3349,6 @@ def batch_save_energy_bills(
         "cloud_error": cloud_error,
 
     }
-
-
-
 
 
 def update_energy_bill(
@@ -3355,6 +3508,8 @@ def update_energy_bill(
     st.session_state["saved_energy_bills"][bill_number] = formatted
 
 
+
+    invalidate_db_caches("bills")
 
     return {
 
@@ -3984,6 +4139,23 @@ def get_all_energy_bills() -> pd.DataFrame:
 
     client = get_supabase_client()
 
+    if _is_cacheable_client(client):
+        def _load_energy_bills() -> pd.DataFrame:
+            try:
+                res = client.table("energy_bills").select("*").order("created_at", desc=True).execute()
+                if res.data:
+                    return pd.DataFrame(res.data)
+                if res.data is not None:
+                    if _IN_MEMORY_UPLOADED_BILLS:
+                        return pd.DataFrame(list(_IN_MEMORY_UPLOADED_BILLS.values()))
+                    return pd.DataFrame()
+            except Exception:
+                pass
+            if _IN_MEMORY_UPLOADED_BILLS:
+                return pd.DataFrame(list(_IN_MEMORY_UPLOADED_BILLS.values()))
+            return pd.DataFrame()
+        return _cached_df_call("energy_bills", client, _load_energy_bills, ttl=20.0)
+
     if client:
 
         try:
@@ -4081,6 +4253,8 @@ def delete_energy_bill(bill_number: str) -> dict[str, Any]:
     st.session_state["deleted_bills"].add(bill_number)
 
 
+
+    invalidate_db_caches("bills")
 
     return {"status": "DELETED", "cloud_synced": cloud_deleted, "bill_number": bill_number}
 
@@ -4268,6 +4442,8 @@ def save_provisional_energy_bill(
 
 
 
+    invalidate_db_caches("bills")
+
     return {
 
         "status": "SUCCESS" if cloud_saved or not client else "ERROR",
@@ -4281,9 +4457,6 @@ def save_provisional_energy_bill(
         "payload": payload,
 
     }
-
-
-
 
 
 def batch_save_provisional_energy_bills(
@@ -4396,6 +4569,8 @@ def batch_save_provisional_energy_bills(
 
 
 
+    invalidate_db_caches("bills")
+
     return {
 
         "status": "SUCCESS" if (cloud_saved or not client) else "ERROR",
@@ -4411,9 +4586,6 @@ def batch_save_provisional_energy_bills(
         "cloud_error": cloud_error,
 
     }
-
-
-
 
 
 def get_existing_provisional_bill_numbers() -> dict[str, str]:
@@ -4478,6 +4650,19 @@ def get_all_provisional_energy_bills() -> pd.DataFrame:
 
     client = get_supabase_client()
 
+    if _is_cacheable_client(client):
+        def _load_prov_bills() -> pd.DataFrame:
+            try:
+                res = client.table("energy_bills_provisional").select("*").order("created_at", desc=True).execute()
+                if res.data:
+                    return pd.DataFrame(res.data)
+                if res.data is not None:
+                    return pd.DataFrame()
+            except Exception:
+                pass
+            return pd.DataFrame(DEFAULT_PROVISIONAL_BILLS)
+        return _cached_df_call("provisional_bills", client, _load_prov_bills, ttl=20.0)
+
     if client:
 
         try:
@@ -4537,6 +4722,8 @@ def delete_provisional_energy_bill(bill_number: str) -> dict[str, Any]:
         st.session_state["saved_provisional_bills"].pop(target_no, None)
 
 
+
+    invalidate_db_caches("bills")
 
     return {"status": "DELETED", "cloud_deleted": cloud_deleted, "bill_number": target_no}
 
@@ -4658,6 +4845,23 @@ def get_all_payment_receipts() -> pd.DataFrame:
     """Fetch payment receipts from public.payment_receipts, in-memory store, session state, or authentic defaults."""
 
     client = get_supabase_client()
+
+    if _is_cacheable_client(client):
+        def _load_receipts() -> pd.DataFrame:
+            try:
+                res = client.table("payment_receipts").select("*").order("created_at", desc=True).execute()
+                if res.data:
+                    return pd.DataFrame(res.data)
+                if res.data is not None:
+                    if _IN_MEMORY_PAYMENT_RECEIPTS:
+                        return pd.DataFrame(list(_IN_MEMORY_PAYMENT_RECEIPTS.values()))
+                    return pd.DataFrame()
+            except Exception:
+                pass
+            if _IN_MEMORY_PAYMENT_RECEIPTS:
+                return pd.DataFrame(list(_IN_MEMORY_PAYMENT_RECEIPTS.values()))
+            return pd.DataFrame()
+        return _cached_df_call("payment_receipts", client, _load_receipts, ttl=20.0)
 
     if client:
 
@@ -5007,6 +5211,8 @@ def save_payment_receipt(receipt_record: dict[str, Any], prevent_duplicates: boo
 
 
 
+    invalidate_db_caches("receipts", "bills")
+
     return {"status": "SUCCESS", "cloud_synced": cloud_synced, "payload": receipt_record}
 
 
@@ -5130,6 +5336,11 @@ def _clean_kpi_num(val: Any, default: float = 0.0) -> float:
 
 
 def get_unified_billing_kpi_dataset() -> pd.DataFrame:
+    client = get_supabase_client()
+    return _cached_df_call("unified_kpi", client, _build_unified_billing_kpi_dataset, ttl=20.0)
+
+
+def _build_unified_billing_kpi_dataset() -> pd.DataFrame:
 
     """
 
@@ -5147,13 +5358,15 @@ def get_unified_billing_kpi_dataset() -> pd.DataFrame:
 
     """
 
-    actual_bills_df = get_all_energy_bills()
-
-    prov_bills_df = get_all_provisional_energy_bills()
-
-    receipts_df = get_all_payment_receipts()
-
-    consumer_map = get_consumer_mapping_dict()
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        f_actual = executor.submit(get_all_energy_bills)
+        f_prov = executor.submit(get_all_provisional_energy_bills)
+        f_receipts = executor.submit(get_all_payment_receipts)
+        f_cons = executor.submit(get_consumer_mapping_dict)
+        actual_bills_df = f_actual.result()
+        prov_bills_df = f_prov.result()
+        receipts_df = f_receipts.result()
+        consumer_map = f_cons.result()
 
 
 
@@ -6340,43 +6553,27 @@ def get_official_bill_register() -> pd.DataFrame:
 
     client = get_supabase_client()
 
-    if client:
+    def _load_official() -> pd.DataFrame:
+        if client and not _is_relation_missing("vw_official_bill_register", client):
+            try:
+                res = client.table("vw_official_bill_register").select("*").execute()
+                if res.data:
+                    return _ensure_official_register_columns(pd.DataFrame(res.data))
+            except Exception as exc:
+                _note_relation_error("vw_official_bill_register", exc, client)
 
-        try:
+        kpi_df = get_unified_billing_kpi_dataset()
+        if kpi_df.empty:
+            return pd.DataFrame()
 
-            res = client.table("vw_official_bill_register").select("*").execute()
+        cond = (kpi_df["bill_basis"] == "ACTUAL")
+        if "is_voided" in kpi_df.columns:
+            cond = cond & (~kpi_df["is_voided"].astype(bool))
+        if "superseded_by_bill_number" in kpi_df.columns:
+            cond = cond & (kpi_df["superseded_by_bill_number"].fillna("").str.strip() == "")
+        return _ensure_official_register_columns(kpi_df[cond].copy())
 
-            if res.data:
-
-                return _ensure_official_register_columns(pd.DataFrame(res.data))
-
-        except Exception:
-
-            pass
-
-
-
-    kpi_df = get_unified_billing_kpi_dataset()
-
-    if kpi_df.empty:
-
-        return pd.DataFrame()
-
-
-
-    # Filter out voided and superseded records
-
-    cond = (kpi_df["bill_basis"] == "ACTUAL")
-
-    if "is_voided" in kpi_df.columns:
-
-        cond = cond & (~kpi_df["is_voided"].astype(bool))
-
-    if "superseded_by_bill_number" in kpi_df.columns:
-
-        cond = cond & (kpi_df["superseded_by_bill_number"].fillna("").str.strip() == "")
-
-    return _ensure_official_register_columns(kpi_df[cond].copy())
+    return _cached_df_call("official_register", client, _load_official, ttl=20.0)
 
 
 
@@ -6388,59 +6585,44 @@ def get_bill_review_queue() -> pd.DataFrame:
 
     client = get_supabase_client()
 
-    if client:
+    def _load_review_queue() -> pd.DataFrame:
+        if client:
+            if not _is_relation_missing("bill_review_queue", client):
+                try:
+                    res = client.table("bill_review_queue").select("*").execute()
+                    if res.data:
+                        return pd.DataFrame(res.data)
+                    if res.data is not None and not _IN_MEMORY_REVIEW_QUEUE:
+                        return pd.DataFrame(columns=[
+                            "candidate_id", "bill_number", "consumer_account_no", "toll_plaza_id",
+                            "bill_type", "bill_month", "bill_basis", "amount", "units",
+                            "exception_reason", "hold_reason_code", "status", "source_filename", "raw_payload"
+                        ])
+                except Exception as exc:
+                    _note_relation_error("bill_review_queue", exc, client)
+            if not _is_relation_missing("vw_bill_review_queue", client):
+                try:
+                    res = client.table("vw_bill_review_queue").select("*").execute()
+                    if res.data:
+                        return pd.DataFrame(res.data)
+                except Exception as exc:
+                    _note_relation_error("vw_bill_review_queue", exc, client)
 
-        try:
+        records = list(_IN_MEMORY_REVIEW_QUEUE.values())
+        if "bill_review_queue" in st.session_state and st.session_state["bill_review_queue"]:
+            for c in st.session_state["bill_review_queue"]:
+                cid = c.get("candidate_id")
+                if cid and cid not in {r.get("candidate_id") for r in records}:
+                    records.append(c)
+        if records:
+            return pd.DataFrame(records)
+        return pd.DataFrame(columns=[
+            "candidate_id", "bill_number", "consumer_account_no", "toll_plaza_id",
+            "bill_type", "bill_month", "bill_basis", "amount", "units",
+            "exception_reason", "hold_reason_code", "status", "source_filename", "raw_payload"
+        ])
 
-            res = client.table("bill_review_queue").select("*").execute()
-
-            if res.data:
-
-                return pd.DataFrame(res.data)
-
-        except Exception:
-
-            try:
-
-                res = client.table("vw_bill_review_queue").select("*").execute()
-
-                if res.data:
-
-                    return pd.DataFrame(res.data)
-
-            except Exception:
-
-                pass
-
-
-
-    records = list(_IN_MEMORY_REVIEW_QUEUE.values())
-
-    if "bill_review_queue" in st.session_state and st.session_state["bill_review_queue"]:
-
-        for c in st.session_state["bill_review_queue"]:
-
-            cid = c.get("candidate_id")
-
-            if cid and cid not in {r.get("candidate_id") for r in records}:
-
-                records.append(c)
-
-
-
-    if records:
-
-        return pd.DataFrame(records)
-
-    return pd.DataFrame(columns=[
-
-        "candidate_id", "bill_number", "consumer_account_no", "toll_plaza_id",
-
-        "bill_type", "bill_month", "bill_basis", "amount", "units",
-
-        "exception_reason", "hold_reason_code", "status", "source_filename", "raw_payload"
-
-    ])
+    return _cached_df_call("review_queue", client, _load_review_queue, ttl=20.0)
 
 
 
@@ -6505,6 +6687,8 @@ def save_to_review_queue(candidate: dict[str, Any], prevent_duplicates: bool = T
         }
 
     q.append(candidate)
+
+    invalidate_db_caches("review_queue")
 
     log_audit_event("HELD_IN_REVIEW", f"Bill {candidate.get('bill_number')} held: {candidate.get('exception_reason')}", "CANDIDATE", cid, "HELD")
 
@@ -6648,6 +6832,8 @@ def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None =
 
 
 
+    invalidate_db_caches("review_queue", "bills")
+
     log_audit_event("BILL_VERIFIED_AND_POSTED", f"Bill {b_no} ({ac_no} {b_mo}) verified and posted to official register", "BILL", b_no, "POSTED")
 
     return {"status": "SUCCESS", "bill_number": b_no, "is_edited": bool(cand.get("is_edited", False)), "payload": save_res.get("payload", cand), "message": f"Bill {b_no} officially verified and posted to register"}
@@ -6686,6 +6872,8 @@ def delete_held_draft(candidate_id: str) -> dict[str, Any]:
 
         ]
 
+    invalidate_db_caches("review_queue")
+
     log_audit_event("HELD_DRAFT_DELETED", f"Candidate {candidate_id} removed from review queue", "CANDIDATE", candidate_id, "DELETED")
 
     return {"status": "SUCCESS", "candidate_id": candidate_id}
@@ -6708,47 +6896,37 @@ def get_rejected_bills_bucket() -> pd.DataFrame:
 
     client = get_supabase_client()
 
-    if client:
+    def _load_rejected() -> pd.DataFrame:
+        if client and not _is_relation_missing("bill_rejected_bucket", client):
+            try:
+                res = client.table("bill_rejected_bucket").select("*").order("created_at", desc=True).execute()
+                if res.data:
+                    return pd.DataFrame(res.data)
+                if res.data is not None and not _IN_MEMORY_REJECTED_BILLS:
+                    return pd.DataFrame(columns=[
+                        "rejection_id", "candidate_id", "bill_number", "consumer_account_no",
+                        "bill_month", "amount", "source_filename", "rejection_reason",
+                        "rejection_notes", "rejected_by", "rejected_at", "status"
+                    ])
+            except Exception as exc:
+                _note_relation_error("bill_rejected_bucket", exc, client)
 
-        try:
+        records = list(_IN_MEMORY_REJECTED_BILLS.values())
+        if "rejected_bills_bucket" in st.session_state and st.session_state["rejected_bills_bucket"]:
+            for r in st.session_state["rejected_bills_bucket"]:
+                if r.get("rejection_id") and r["rejection_id"] not in {x.get("rejection_id") for x in records}:
+                    records.append(r)
 
-            res = client.table("bill_rejected_bucket").select("*").order("created_at", desc=True).execute()
+        if records:
+            return pd.DataFrame(records)
 
-            if res.data:
+        return pd.DataFrame(columns=[
+            "rejection_id", "candidate_id", "bill_number", "consumer_account_no",
+            "bill_month", "amount", "source_filename", "rejection_reason",
+            "rejection_notes", "rejected_by", "rejected_at", "status"
+        ])
 
-                return pd.DataFrame(res.data)
-
-        except Exception:
-
-            pass
-
-
-
-    records = list(_IN_MEMORY_REJECTED_BILLS.values())
-
-    if "rejected_bills_bucket" in st.session_state and st.session_state["rejected_bills_bucket"]:
-
-        for r in st.session_state["rejected_bills_bucket"]:
-
-            if r.get("rejection_id") and r["rejection_id"] not in {x.get("rejection_id") for x in records}:
-
-                records.append(r)
-
-
-
-    if records:
-
-        return pd.DataFrame(records)
-
-    return pd.DataFrame(columns=[
-
-        "rejection_id", "candidate_id", "bill_number", "consumer_account_no",
-
-        "bill_month", "amount", "source_filename", "rejection_reason",
-
-        "rejection_notes", "rejected_by", "rejected_at", "status"
-
-    ])
+    return _cached_df_call("rejected_bucket", client, _load_rejected, ttl=20.0)
 
 
 
@@ -6882,6 +7060,8 @@ def move_to_rejected_bucket(
 
 
 
+    invalidate_db_caches("rejected_bucket", "review_queue")
+
     log_audit_event("BILL_REJECTED_TO_BUCKET", f"Bill {b_no} ({ac_no} {b_mo}) moved to Rejected Bucket: {reason}", "BILL", b_no, "REJECTED")
 
     return {"status": "SUCCESS", "rejection_id": rejection_id, "bill_number": b_no, "message": f"Bill {b_no} moved to Rejected Bucket"}
@@ -6927,6 +7107,8 @@ def save_rejected_bill(record: dict[str, Any]) -> dict[str, Any]:
         st.session_state["rejected_bills_bucket"] = []
 
     st.session_state["rejected_bills_bucket"].append(record)
+
+    invalidate_db_caches("rejected_bucket")
 
     return {"status": "SUCCESS", "rejection_id": rejection_id}
 
@@ -6992,6 +7174,8 @@ def restore_rejected_bill(rejection_id: str) -> dict[str, Any]:
 
 
 
+    invalidate_db_caches("rejected_bucket", "review_queue")
+
     log_audit_event("BILL_RESTORED_FROM_REJECTED", f"Bill {cand_data.get('bill_number')} restored to Review Queue", "BILL", cand_data.get("bill_number", ""), "RESTORED")
 
     return {"status": "SUCCESS", "message": f"Bill {cand_data.get('bill_number')} restored to Review Queue successfully"}
@@ -7029,6 +7213,8 @@ def delete_rejected_bill(rejection_id: str) -> dict[str, Any]:
             if r.get("rejection_id") != rejection_id
 
         ]
+
+    invalidate_db_caches("rejected_bucket")
 
     log_audit_event("REJECTED_BILL_PURGED", f"Rejection {rejection_id} purged permanently", "REJECTED_RECORD", rejection_id, "PURGED")
 
@@ -7071,6 +7257,8 @@ def void_posted_bill(bill_number: str, void_reason: str) -> dict[str, Any]:
 
 
     st.session_state.setdefault("voided_bills", set()).add(bill_number)
+
+    invalidate_db_caches("bills")
 
     log_audit_event("BILL_VOIDED_REVERSED", f"Bill {bill_number} voided/reversed: {void_reason}", "BILL", bill_number, "VOIDED")
 
@@ -7118,6 +7306,8 @@ def replace_average_with_actual(average_bill_number: str, actual_bill: dict[str,
 
 
 
+    invalidate_db_caches("bills")
+
     log_audit_event("AVERAGE_SUPERSEDED", f"Average bill {average_bill_number} superseded by Actual bill {act_no}", "PROVISIONAL_BILL", average_bill_number, "SUPERSEDED")
 
     return {"status": "SUCCESS", "superseded": average_bill_number, "replaced_by": act_no}
@@ -7126,89 +7316,62 @@ def replace_average_with_actual(average_bill_number: str, actual_bill: dict[str,
 
 
 
-def get_receipt_reconciliation() -> pd.DataFrame:
-
-    """Returns receipt reconciliation with allocation details (vw_receipt_reconciliation)."""
-
+def _compute_receipt_reconciliation(receipts_df: pd.DataFrame) -> pd.DataFrame:
     from bill_extractor.extractor_receipt_full import normalize_bill_month
 
-    client = get_supabase_client()
-
-    if client:
-
-        try:
-
-            res = client.table("vw_receipt_reconciliation").select("*").execute()
-
-            if res.data:
-
-                return pd.DataFrame(res.data)
-
-        except Exception:
-
-            pass
-
-
-
-    receipts_df = get_all_payment_receipts()
-
     if receipts_df.empty:
-
         return pd.DataFrame()
 
-
-
     rows = []
-
     try:
-
         allocations = st.session_state.get("receipt_allocations", {})
-
     except Exception:
-
         allocations = {}
 
     for r in receipts_df.to_dict(orient="records"):
-
         r_no = str(r.get("receipt_no", "")).strip()
-
         amt = _clean_kpi_num(r.get("amount_paid"))
-
         alloc = allocations.get(r_no, amt)
-
         norm_bm = normalize_bill_month(str(r.get("bill_month") or r.get("Bill Month") or ""))
-
         rows.append({
-
             "receipt_no": r_no,
-
             "consumer_no": str(r.get("consumer_no") or r.get("account_no") or ""),
-
             "payment_type": str(r.get("payment_type") or r.get("Payment Type") or "ONLINE").strip(),
-
             "amount_paid": amt,
-
             "receipt_amount": amt,
-
             "collections_date": str(r.get("collections_date") or r.get("Collections Date") or "").strip(),
-
             "bill_month": norm_bm,
-
             "category": str(r.get("category") or r.get("Category") or "PUBLIC LIGHT").strip(),
-
             "office_name": str(r.get("office_name") or r.get("Office Name") or "ESO RE SECTION").strip(),
-
             "allocated_amount": alloc,
-
             "unallocated_balance": max(0.0, amt - alloc),
-
             "allocation_status": "MATCHED" if alloc >= amt else ("PARTIAL" if alloc > 0 else "UNALLOCATED"),
-
             "source_pdf": str(r.get("source_pdf") or ""),
-
         })
 
     return pd.DataFrame(rows)
+
+
+def get_receipt_reconciliation(receipts_df: pd.DataFrame | None = None) -> pd.DataFrame:
+
+    """Returns receipt reconciliation with allocation details (vw_receipt_reconciliation)."""
+
+    client = get_supabase_client()
+
+    if receipts_df is not None:
+        return _compute_receipt_reconciliation(receipts_df)
+
+    def _load_receipt_recon() -> pd.DataFrame:
+        if client and not _is_relation_missing("vw_receipt_reconciliation", client):
+            try:
+                res = client.table("vw_receipt_reconciliation").select("*").execute()
+                if res.data:
+                    return pd.DataFrame(res.data)
+            except Exception as exc:
+                _note_relation_error("vw_receipt_reconciliation", exc, client)
+        return _compute_receipt_reconciliation(get_all_payment_receipts())
+
+    return _cached_df_call("receipt_recon", client, _load_receipt_recon, ttl=20.0)
 
 
 
@@ -7244,6 +7407,8 @@ def allocate_receipt_to_bill(receipt_no: str, bill_number: str, allocated_amount
 
     alloc_map[receipt_no] = alloc_map.get(receipt_no, 0.0) + allocated_amount
 
+    invalidate_db_caches("receipts")
+
     log_audit_event("RECEIPT_ALLOCATED", f"Receipt {receipt_no} allocated ₹{allocated_amount:,.2f} to Bill {bill_number}", "RECEIPT", receipt_no, "ALLOCATED")
 
     return {"status": "SUCCESS", "receipt_no": receipt_no, "bill_number": bill_number, "allocated_amount": allocated_amount}
@@ -7258,69 +7423,41 @@ def get_budget_vs_actual() -> pd.DataFrame:
 
     client = get_supabase_client()
 
-    if client:
+    def _load_budget() -> pd.DataFrame:
+        if client and not _is_relation_missing("vw_budget_vs_actual", client):
+            try:
+                res = client.table("vw_budget_vs_actual").select("*").execute()
+                if res.data:
+                    return pd.DataFrame(res.data)
+            except Exception as exc:
+                _note_relation_error("vw_budget_vs_actual", exc, client)
 
-        try:
+        reg_df = get_official_bill_register()
+        if reg_df.empty:
+            return pd.DataFrame()
 
-            res = client.table("vw_budget_vs_actual").select("*").execute()
+        budgets = {"TP01": 250000.0, "TP02": 220000.0, "TP03": 200000.0}
+        rows = []
+        for plz in ["TP01", "TP02", "TP03"]:
+            sub = reg_df[reg_df["toll_plaza_id"] == plz]
+            b_amt = budgets.get(plz, 200000.0)
+            act_amt = float(sub["total_amount_payable"].sum()) if not sub.empty else 0.0
+            paid_amt = float(sub["amount_paid"].sum()) if not sub.empty else 0.0
+            var_amt = act_amt - b_amt
+            var_pct = round((var_amt / b_amt) * 100.0, 2) if b_amt > 0 else 0.0
+            rows.append({
+                "toll_plaza_id": plz,
+                "bill_month": "Sep 2026",
+                "financial_year": "2026-27",
+                "approved_budget": b_amt,
+                "actual_billed_amount": act_amt,
+                "actual_paid_amount": paid_amt,
+                "budget_variance_amount": var_amt,
+                "budget_variance_percentage": var_pct,
+            })
+        return pd.DataFrame(rows)
 
-            if res.data:
-
-                return pd.DataFrame(res.data)
-
-        except Exception:
-
-            pass
-
-
-
-    reg_df = get_official_bill_register()
-
-    if reg_df.empty:
-
-        return pd.DataFrame()
-
-
-
-    budgets = {"TP01": 250000.0, "TP02": 220000.0, "TP03": 200000.0}
-
-    rows = []
-
-    for plz in ["TP01", "TP02", "TP03"]:
-
-        sub = reg_df[reg_df["toll_plaza_id"] == plz]
-
-        b_amt = budgets.get(plz, 200000.0)
-
-        act_amt = float(sub["total_amount_payable"].sum()) if not sub.empty else 0.0
-
-        paid_amt = float(sub["amount_paid"].sum()) if not sub.empty else 0.0
-
-        var_amt = act_amt - b_amt
-
-        var_pct = round((var_amt / b_amt) * 100.0, 2) if b_amt > 0 else 0.0
-
-        rows.append({
-
-            "toll_plaza_id": plz,
-
-            "bill_month": "Sep 2026",
-
-            "financial_year": "2026-27",
-
-            "approved_budget": b_amt,
-
-            "actual_billed_amount": act_amt,
-
-            "actual_paid_amount": paid_amt,
-
-            "budget_variance_amount": var_amt,
-
-            "budget_variance_percentage": var_pct,
-
-        })
-
-    return pd.DataFrame(rows)
+    return _cached_df_call("budget_vs_actual", client, _load_budget, ttl=20.0)
 
 
 
@@ -7474,87 +7611,50 @@ def get_rebate_performance() -> pd.DataFrame:
 
     client = get_supabase_client()
 
-    if client:
+    def _load_rebate() -> pd.DataFrame:
+        if client and not _is_relation_missing("vw_rebate_performance", client):
+            try:
+                res = client.table("vw_rebate_performance").select("*").execute()
+                if res.data:
+                    return pd.DataFrame(res.data)
+            except Exception as exc:
+                _note_relation_error("vw_rebate_performance", exc, client)
 
-        try:
+        reg_df = get_official_bill_register()
+        if reg_df.empty:
+            return pd.DataFrame()
 
-            res = client.table("vw_rebate_performance").select("*").execute()
+        rows = []
+        plazas = sorted(list(reg_df["toll_plaza_id"].dropna().unique())) if "toll_plaza_id" in reg_df.columns else ["TP01", "TP02", "TP03"]
+        if not plazas:
+            plazas = ["TP01", "TP02", "TP03"]
 
-            if res.data:
+        for plz in plazas:
+            sub = reg_df[reg_df["toll_plaza_id"] == plz]
+            if sub.empty:
+                continue
+            tot_b = len(sub)
+            elig = float(sub["prompt_rebate"].sum()) if "prompt_rebate" in sub.columns else 0.0
+            availed = float(sub["rebate_availed"].sum()) if "rebate_availed" in sub.columns else 0.0
+            lost = float(sub["rebate_loss"].sum()) if "rebate_loss" in sub.columns else max(0.0, elig - availed)
+            rate = round((availed / elig) * 100.0, 2) if elig > 0 else 0.0
+            b_mo = str(sub["bill_month"].iloc[0]) if "bill_month" in sub.columns and not sub.empty else "02/2026"
+            f_yr = str(sub.get("financial_year", pd.Series(["2026-27"])).iloc[0])
+            rows.append({
+                "toll_plaza_id": plz,
+                "bill_month": b_mo,
+                "financial_year": f_yr,
+                "total_bills": tot_b,
+                "eligible_prompt_rebate": elig,
+                "claimed_prompt_rebate": availed,
+                "rebate_availed": availed,
+                "lost_prompt_rebate": lost,
+                "rebate_loss": lost,
+                "rebate_realization_rate": rate,
+            })
+        return pd.DataFrame(rows)
 
-                return pd.DataFrame(res.data)
-
-        except Exception:
-
-            pass
-
-
-
-    reg_df = get_official_bill_register()
-
-    if reg_df.empty:
-
-        return pd.DataFrame()
-
-
-
-    rows = []
-
-    plazas = sorted(list(reg_df["toll_plaza_id"].dropna().unique())) if "toll_plaza_id" in reg_df.columns else ["TP01", "TP02", "TP03"]
-
-    if not plazas:
-
-        plazas = ["TP01", "TP02", "TP03"]
-
-
-
-    for plz in plazas:
-
-        sub = reg_df[reg_df["toll_plaza_id"] == plz]
-
-        if sub.empty:
-
-            continue
-
-        tot_b = len(sub)
-
-        elig = float(sub["prompt_rebate"].sum()) if "prompt_rebate" in sub.columns else 0.0
-
-        availed = float(sub["rebate_availed"].sum()) if "rebate_availed" in sub.columns else 0.0
-
-        lost = float(sub["rebate_loss"].sum()) if "rebate_loss" in sub.columns else max(0.0, elig - availed)
-
-        rate = round((availed / elig) * 100.0, 2) if elig > 0 else 0.0
-
-        b_mo = str(sub["bill_month"].iloc[0]) if "bill_month" in sub.columns and not sub.empty else "02/2026"
-
-        f_yr = str(sub.get("financial_year", pd.Series(["2026-27"])).iloc[0])
-
-        rows.append({
-
-            "toll_plaza_id": plz,
-
-            "bill_month": b_mo,
-
-            "financial_year": f_yr,
-
-            "total_bills": tot_b,
-
-            "eligible_prompt_rebate": elig,
-
-            "claimed_prompt_rebate": availed,
-
-            "rebate_availed": availed,
-
-            "lost_prompt_rebate": lost,
-
-            "rebate_loss": lost,
-
-            "rebate_realization_rate": rate,
-
-        })
-
-    return pd.DataFrame(rows)
+    return _cached_df_call("rebate_performance", client, _load_rebate, ttl=20.0)
 
 
 
@@ -7566,35 +7666,26 @@ def get_audit_events() -> pd.DataFrame:
 
     client = get_supabase_client()
 
-    if client:
+    def _load_audit() -> pd.DataFrame:
+        if client and not _is_relation_missing("audit_events", client):
+            try:
+                res = client.table("audit_events").select("*").order("created_at", desc=True).limit(100).execute()
+                if res.data:
+                    return pd.DataFrame(res.data)
+                if res.data is not None:
+                    return pd.DataFrame()
+            except Exception as exc:
+                _note_relation_error("audit_events", exc, client)
 
-        try:
+        if "audit_events" not in st.session_state:
+            st.session_state["audit_events"] = [
+                {"time": "09:40", "event_type": "SYSTEM_START", "details": "Roadmap reconciliation engine initialized", "result": "RECORDED"},
+                {"time": "09:45", "event_type": "SCHEMA_AUDIT", "details": "Real-time views verified with 0 dummy records", "result": "VERIFIED"},
+                {"time": "10:00", "event_type": "BATCH_UPLOAD", "details": "Batch of 14 actual bills processed", "result": "COMPLETED"},
+            ]
+        return pd.DataFrame(st.session_state["audit_events"])
 
-            res = client.table("audit_events").select("*").order("created_at", desc=True).limit(100).execute()
-
-            if res.data:
-
-                return pd.DataFrame(res.data)
-
-        except Exception:
-
-            pass
-
-
-
-    if "audit_events" not in st.session_state:
-
-        st.session_state["audit_events"] = [
-
-            {"time": "09:40", "event_type": "SYSTEM_START", "details": "Roadmap reconciliation engine initialized", "result": "RECORDED"},
-
-            {"time": "09:45", "event_type": "SCHEMA_AUDIT", "details": "Real-time views verified with 0 dummy records", "result": "VERIFIED"},
-
-            {"time": "10:00", "event_type": "BATCH_UPLOAD", "details": "Batch of 14 actual bills processed", "result": "COMPLETED"},
-
-        ]
-
-    return pd.DataFrame(st.session_state["audit_events"])
+    return _cached_df_call("audit_events", client, _load_audit, ttl=15.0)
 
 
 
@@ -7630,6 +7721,8 @@ def log_audit_event(event_type: str, details: str, entity_type: str = "BILL", en
 
             pass
 
+    invalidate_db_caches("audit_events")
+
 
 
     events = st.session_state.setdefault("audit_events", [])
@@ -7654,7 +7747,10 @@ def log_audit_event(event_type: str, details: str, entity_type: str = "BILL", en
 
 
 
-def get_merged_bill_receipt_reconciliation() -> pd.DataFrame:
+def get_merged_bill_receipt_reconciliation(
+    bills_df: pd.DataFrame | None = None,
+    receipts_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
 
     """
 
@@ -7700,9 +7796,34 @@ def get_merged_bill_receipt_reconciliation() -> pd.DataFrame:
 
     """
 
-    bills_df = _ensure_official_register_columns(get_official_bill_register())
+    if bills_df is not None or receipts_df is not None:
+        return _compute_merged_bill_receipt_reconciliation(bills_df, receipts_df)
 
-    receipts_df = get_all_payment_receipts()
+    client = get_supabase_client()
+    return _cached_df_call(
+        "merged_reconciliation",
+        client,
+        lambda: _compute_merged_bill_receipt_reconciliation(None, None),
+        ttl=20.0,
+    )
+
+
+def _compute_merged_bill_receipt_reconciliation(
+    bills_df: pd.DataFrame | None = None,
+    receipts_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+
+    if bills_df is None and receipts_df is None:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fb = executor.submit(get_official_bill_register)
+            fr = executor.submit(get_all_payment_receipts)
+            raw_bills = fb.result()
+            receipts_df = fr.result()
+    else:
+        raw_bills = bills_df if bills_df is not None else get_official_bill_register()
+        receipts_df = receipts_df if receipts_df is not None else get_all_payment_receipts()
+
+    bills_df = raw_bills if (not raw_bills.empty and "Bill Type" in raw_bills.columns) else _ensure_official_register_columns(raw_bills)
 
 
 
@@ -7977,14 +8098,42 @@ def get_merged_bill_receipt_reconciliation() -> pd.DataFrame:
 # AUTHORITATIVE MONTH-WISE BILL GENERATION & PAYMENT CLEARANCE
 # ---------------------------------------------------------------------------
 
-def get_month_wise_bill_clearance_summary() -> pd.DataFrame:
+def get_month_wise_bill_clearance_summary(
+    merged_df: pd.DataFrame | None = None,
+    consumers_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     """
     Authoritative month-wise aggregation of bills generated, payments done,
     and bills pending against the total expected consumer accounts (60 master accounts).
     Dynamic and updated in real-time from persistent SQL database.
     """
-    merged_df = get_merged_bill_receipt_reconciliation()
-    consumers_df = get_all_consumer_accounts()
+    if merged_df is not None or consumers_df is not None:
+        return _compute_month_wise_bill_clearance_summary(merged_df, consumers_df)
+
+    client = get_supabase_client()
+    return _cached_df_call(
+        "monthwise_clearance",
+        client,
+        lambda: _compute_month_wise_bill_clearance_summary(None, None),
+        ttl=20.0,
+    )
+
+
+def _compute_month_wise_bill_clearance_summary(
+    merged_df: pd.DataFrame | None = None,
+    consumers_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    if merged_df is None and consumers_df is None:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fm = executor.submit(get_merged_bill_receipt_reconciliation)
+            fc = executor.submit(get_all_consumer_accounts)
+            merged_df = fm.result()
+            consumers_df = fc.result()
+    else:
+        if merged_df is None:
+            merged_df = get_merged_bill_receipt_reconciliation()
+        if consumers_df is None:
+            consumers_df = get_all_consumer_accounts()
     total_master = len(consumers_df)
 
     if merged_df.empty:

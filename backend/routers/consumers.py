@@ -1,8 +1,11 @@
+import logging
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 import sys
 import os
 from typing import Any
+
+logger = logging.getLogger("srtpl.consumers")
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "active_app"))
 if APP_DIR not in sys.path:
@@ -70,7 +73,8 @@ def create_consumer(payload: ConsumerCrudPayload) -> dict[str, Any]:
 
     res = save_consumer_account({**payload.model_dump(), "consumer_account_no": ac_no})
     if res.get("status") != "SUCCESS":
-        raise HTTPException(status_code=500, detail=res.get("error") or res.get("cloud_error") or "Failed to create consumer.")
+        logger.warning("Failed to create consumer %s: %s", ac_no, res.get("cloud_error") or res.get("error"))
+        raise HTTPException(status_code=500, detail=res.get("error") or "Failed to create consumer.")
     log_audit_event("CONSUMER_CREATED", f"Created consumer account {ac_no} ({payload.toll_plaza_id}/{payload.bill_type})", "CONSUMER", ac_no, "CREATED")
     return {"status": "CREATED", "consumer": res.get("payload"), "cloud_synced": res.get("cloud_synced", False)}
 
@@ -81,7 +85,8 @@ def update_consumer(consumer_account_no: str, payload: ConsumerCrudPayload) -> d
     target = consumer_account_no.strip()
     res = save_consumer_account({**payload.model_dump(), "consumer_account_no": target})
     if res.get("status") != "SUCCESS":
-        raise HTTPException(status_code=500, detail=res.get("error") or res.get("cloud_error") or "Failed to update consumer.")
+        logger.warning("Failed to update consumer %s: %s", target, res.get("cloud_error") or res.get("error"))
+        raise HTTPException(status_code=500, detail=res.get("error") or "Failed to update consumer.")
     log_audit_event("CONSUMER_UPDATED", f"Updated consumer account {target}", "CONSUMER", target, "UPDATED")
     return {"status": "UPDATED", "consumer": res.get("payload"), "cloud_synced": res.get("cloud_synced", False)}
 

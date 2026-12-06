@@ -1,16 +1,28 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import { Sidebar, ModuleKey, BILLING_MODULES, PROTECTED_MODULES } from './components/Sidebar';
 import { Header } from './components/Header';
 
-// Core Energy Bills & Receipts Analytics + Full CRUD Suite
-import { BillAnalyticsDashboardView } from './pages/BillAnalyticsDashboardView';
-import { BillsReceiptsCrudView } from './pages/BillsReceiptsCrudView';
+// Core Energy Bills & Receipts Analytics + Full CRUD Suite (Lazy-loaded chunks)
+const BillAnalyticsDashboardView = lazy(() =>
+  import('./pages/BillAnalyticsDashboardView').then((m) => ({ default: m.BillAnalyticsDashboardView }))
+);
+const BillsReceiptsCrudView = lazy(() =>
+  import('./pages/BillsReceiptsCrudView').then((m) => ({ default: m.BillsReceiptsCrudView }))
+);
 
-// Preserved & Protected Modules (Untouched)
-import { DashboardView } from './pages/DashboardView';
-import { ValidationView } from './pages/ValidationView';
-import { BillReconciliationView } from './pages/BillReconciliationView';
-import { ReportsView } from './pages/ReportsView';
+// Preserved & Protected Modules (Untouched files, lazy-loaded for fast startup)
+const DashboardView = lazy(() =>
+  import('./pages/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const ValidationView = lazy(() =>
+  import('./pages/ValidationView').then((m) => ({ default: m.ValidationView }))
+);
+const BillReconciliationView = lazy(() =>
+  import('./pages/BillReconciliationView').then((m) => ({ default: m.BillReconciliationView }))
+);
+const ReportsView = lazy(() =>
+  import('./pages/ReportsView').then((m) => ({ default: m.ReportsView }))
+);
 
 import {
   BarChart3,
@@ -53,19 +65,27 @@ export function App() {
 
         {/* Responsive Content Container */}
         <main className="flex-1 p-3.5 sm:p-5 md:p-6 lg:p-8 max-w-7xl mx-auto w-full pb-24 lg:pb-8">
-          {/* Energy Bills & Receipts Analytics & CRUD Modules */}
-          {activeModule === 'bill-analytics' && (
-            <BillAnalyticsDashboardView onNavigateToCrud={navigateToCrud} />
-          )}
-          {activeModule === 'bills-crud' && (
-            <BillsReceiptsCrudView initialTab={crudInitialTab} />
-          )}
+          <Suspense
+            fallback={
+              <div className="p-10 rounded-3xl bg-slate-900 border border-slate-800 flex items-center justify-center text-sm text-slate-300">
+                Loading module...
+              </div>
+            }
+          >
+            {/* Energy Bills & Receipts Analytics & CRUD Modules */}
+            {activeModule === 'bill-analytics' && (
+              <BillAnalyticsDashboardView onNavigateToCrud={navigateToCrud} />
+            )}
+            {activeModule === 'bills-crud' && (
+              <BillsReceiptsCrudView initialTab={crudInitialTab} />
+            )}
 
-          {/* Protected Modules (Preserved & Accessible) */}
-          {activeModule === 'bills' && <BillReconciliationView />}
-          {activeModule === 'reports' && <ReportsView />}
-          {activeModule === 'dashboard' && <DashboardView />}
-          {activeModule === 'validation' && <ValidationView />}
+            {/* Protected Modules (Preserved & Accessible) */}
+            {activeModule === 'bills' && <BillReconciliationView />}
+            {activeModule === 'reports' && <ReportsView />}
+            {activeModule === 'dashboard' && <DashboardView />}
+            {activeModule === 'validation' && <ValidationView />}
+          </Suspense>
         </main>
       </div>
 

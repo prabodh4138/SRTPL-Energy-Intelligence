@@ -1,17 +1,30 @@
+const isValidHttpUrl = (raw: string): boolean => {
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
 const normalizeApiUrl = (raw: string): string => {
-  const clean = raw.trim().replace(/\/+$/, '').replace(/\/api$/, '');
+  const trimmed = raw.trim();
+  if (!isValidHttpUrl(trimmed)) {
+    throw new Error('Invalid API URL: only http:// and https:// URLs are permitted.');
+  }
+  const clean = trimmed.replace(/\/+$/, '').replace(/\/api$/, '');
   return `${clean}/api`;
 };
 
 export const getApiBase = (): string => {
   if (typeof window !== 'undefined') {
     const override = localStorage.getItem('SRTPL_API_URL');
-    if (override && override.trim()) {
+    if (override && override.trim() && isValidHttpUrl(override)) {
       return normalizeApiUrl(override);
     }
   }
   const envUrl = import.meta.env.VITE_API_URL;
-  if (envUrl && envUrl.trim()) {
+  if (envUrl && envUrl.trim() && isValidHttpUrl(envUrl)) {
     return normalizeApiUrl(envUrl);
   }
   if (typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
@@ -24,10 +37,13 @@ export const api = {
   getApiBase,
   setApiBase: (url: string) => {
     if (typeof window !== 'undefined') {
-      if (!url) {
+      const clean = url.trim();
+      if (!clean) {
         localStorage.removeItem('SRTPL_API_URL');
+      } else if (isValidHttpUrl(clean)) {
+        localStorage.setItem('SRTPL_API_URL', clean);
       } else {
-        localStorage.setItem('SRTPL_API_URL', url);
+        throw new Error('Invalid backend URL: must start with http:// or https://');
       }
     }
   },
@@ -337,13 +353,17 @@ export const api = {
   },
 
   // --- SRTPL Energy Bills & Receipts Analytics + Full CRUD APIs ---
-  getBillAnalytics: async (filters?: {
-    toll_plaza?: string;
-    bill_type?: string;
-    bill_month?: string;
-    consumer_scope?: string;
-    payment_status?: string;
-  }) => {
+  getBillAnalytics: async (
+    filters?: {
+      toll_plaza?: string;
+      bill_type?: string;
+      bill_month?: string;
+      consumer_scope?: string;
+      payment_status?: string;
+      refresh?: boolean;
+    },
+    signal?: AbortSignal
+  ) => {
     const params = new URLSearchParams({
       toll_plaza: filters?.toll_plaza || 'ALL',
       bill_type: filters?.bill_type || 'ALL',
@@ -351,7 +371,10 @@ export const api = {
       consumer_scope: filters?.consumer_scope || 'ALL',
       payment_status: filters?.payment_status || 'ALL',
     });
-    const res = await fetch(`${getApiBase()}/bills/analytics?${params}`);
+    if (filters?.refresh) {
+      params.set('refresh', 'true');
+    }
+    const res = await fetch(`${getApiBase()}/bills/analytics?${params}`, { signal });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.detail || `Failed to load analytics (HTTP ${res.status})`);

@@ -53,15 +53,23 @@ export const Header: React.FC<HeaderProps> = ({ currentModule, onToggleMobileMen
     return () => clearInterval(interval);
   }, []);
 
+  const [configError, setConfigError] = useState<string | null>(null);
+
   const handleOpenConfig = () => {
+    setConfigError(null);
     setCustomUrl(api.getApiBase().replace(/\/api$/, ''));
     setShowConfig(true);
   };
 
   const handleSaveConfig = () => {
-    api.setApiBase(customUrl.trim());
-    setShowConfig(false);
-    checkStatus(true);
+    try {
+      setConfigError(null);
+      api.setApiBase(customUrl.trim());
+      setShowConfig(false);
+      checkStatus(true);
+    } catch (e: any) {
+      setConfigError(e?.message || 'URL must start with http:// or https://');
+    }
   };
 
   return (
@@ -206,6 +214,9 @@ export const Header: React.FC<HeaderProps> = ({ currentModule, onToggleMobileMen
                   placeholder="http://localhost:8000"
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500 font-mono"
                 />
+                {configError && (
+                  <p className="text-[11px] text-rose-400 mt-1">{configError}</p>
+                )}
               </div>
 
               <div className="text-[11px] text-slate-400 space-y-1 bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">

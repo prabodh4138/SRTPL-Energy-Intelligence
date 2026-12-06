@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 import io
+import re
 from fastapi import APIRouter, Response, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -30,21 +32,62 @@ from core.db_sync import (
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
 
 
+def _safe_filename(raw: str, fallback: str = "Custom_Report") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (raw or "").strip()).strip("_")
+    return (cleaned or fallback)[:40]
+
+
+def _neutralize_spreadsheet_cell(val: Any) -> Any:
+    """Prevent CSV/Excel formula injection (CWE-1236) on untrusted string cells."""
+    if not isinstance(val, str) or not val:
+        return val
+    stripped = val.lstrip(" \t\r\n")
+    if not stripped:
+        return val
+    first = stripped[0]
+    if first in ("=", "+", "@", "\t", "\r"):
+        return f"'{val}"
+    if first == "-":
+        try:
+            float(stripped.replace(",", ""))
+            return val
+        except ValueError:
+            return f"'{val}"
+    return val
+
+
+def _sanitize_df_for_export(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    out = df.copy()
+    for col in out.columns:
+        if out[col].dtype == object:
+            out[col] = out[col].map(_neutralize_spreadsheet_cell)
+    return out
+
+
 @router.get("/summary")
 def get_reports_summary():
-    bills_df = get_official_bill_register()
-    consumers_df = get_all_consumer_accounts()
-    receipts_df = get_receipt_reconciliation()
-    budget_df = get_budget_vs_actual()
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        f_bills = executor.submit(get_official_bill_register)
+        f_cons = executor.submit(get_all_consumer_accounts)
+        f_rcps = executor.submit(get_all_payment_receipts)
+        f_bud = executor.submit(get_budget_vs_actual)
+        bills_df = f_bills.result()
+        consumers_df = f_cons.result()
+        raw_receipts_df = f_rcps.result()
+        budget_df = f_bud.result()
 
-    merged_df = get_merged_bill_receipt_reconciliation()
+    receipts_df = get_receipt_reconciliation(receipts_df=raw_receipts_df)
+    merged_df = get_merged_bill_receipt_reconciliation(bills_df=bills_df, receipts_df=raw_receipts_df)
+    clearance_df = get_month_wise_bill_clearance_summary(merged_df=merged_df, consumers_df=consumers_df)
     reports = [
         {"id": "REP-01", "name": "Authoritative Official Bill Register", "format": "Excel / CSV", "rows": len(bills_df), "category": "Financial Controls"},
         {"id": "REP-02", "name": "60 Consumer Master Roster (3 HT / 57 LT)", "format": "Excel / CSV", "rows": len(consumers_df), "category": "Master Data"},
         {"id": "REP-03", "name": "Payment Receipts Reconciliation & Allocations", "format": "Excel / CSV", "rows": len(receipts_df), "category": "Audit & Clearance"},
         {"id": "REP-04", "name": "Corridor Monthly Budget vs Actual Expenditure", "format": "Excel / CSV", "rows": len(budget_df), "category": "Executive"},
         {"id": "REP-05", "name": "Unified Bill & Receipts Reconciliation Register", "format": "Excel / CSV", "rows": len(merged_df), "category": "Financial Controls"},
-        {"id": "REP-06", "name": "Month-Wise Bill Clearance & Reconciliation Tracker", "format": "Excel / CSV", "rows": len(get_month_wise_bill_clearance_summary()), "category": "Financial Controls"},
+        {"id": "REP-06", "name": "Month-Wise Bill Clearance & Reconciliation Tracker", "format": "Excel / CSV", "rows": len(clearance_df), "category": "Financial Controls"},
     ]
     return {"reports": reports}
 
@@ -125,7 +168,7 @@ def download_bills_csv():
     if "net_payable_amount_after_rbt_dt_rs" not in df.columns:
         df["net_payable_amount_after_rbt_dt_rs"] = df.get("net_after_rebate", 0.0)
 
-    csv_data = df.to_csv(index=False).encode("utf-8")
+    csv_data = _sanitize_df_for_export(df).to_csv(index=False).encode("utf-8")
     headers = {"Content-Disposition": 'attachment; filename="SRTPL_Official_Energy_Bills.csv"'}
     return Response(content=csv_data, headers=headers, media_type="text/csv")
 
@@ -176,7 +219,7 @@ def download_merged_reconciliation_csv():
     df = get_merged_bill_receipt_reconciliation()
     if df.empty:
         raise HTTPException(status_code=400, detail="Cannot export: No bill or receipt records are available.")
-    csv_data = df.to_csv(index=False).encode("utf-8")
+    csv_data = _sanitize_df_for_export(df).to_csv(index=False).encode("utf-8")
     headers = {"Content-Disposition": 'attachment; filename="SRTPL_Unified_Bill_Receipts_Reconciliation.csv"'}
     return Response(content=csv_data, headers=headers, media_type="text/csv")
 
@@ -198,7 +241,7 @@ def download_receipts_csv():
     df = get_all_payment_receipts()
     if df.empty:
         raise HTTPException(status_code=400, detail="Cannot export: No payment receipts are recorded in database.")
-    csv_data = df.to_csv(index=False).encode("utf-8")
+    csv_data = _sanitize_df_for_export(df).to_csv(index=False).encode("utf-8")
     headers = {"Content-Disposition": 'attachment; filename="SRTPL_Payment_Receipts_Register.csv"'}
     return Response(content=csv_data, headers=headers, media_type="text/csv")
 
@@ -297,10 +340,10 @@ def export_custom_report(payload: CustomExportPayload):
         data_list.append(row_dict)
 
     df = pd.DataFrame(data_list)
-    clean_title = (payload.title or "Custom_Report").replace(" ", "_")[:30]
+    clean_title = _safe_filename(payload.title, "Custom_Report")[:30]
 
     if payload.format.lower() == "csv":
-        csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
+        csv_bytes = _sanitize_df_for_export(df).to_csv(index=False).encode("utf-8-sig")
         headers = {"Content-Disposition": f'attachment; filename="SRTPL_{clean_title}.csv"'}
         return Response(content=csv_bytes, headers=headers, media_type="text/csv")
 
@@ -406,8 +449,12 @@ def get_unbilled_consumers_api(bill_month: str):
 
 @router.get("/download-month-wise-excel")
 def download_month_wise_excel():
-    summary_df = get_month_wise_bill_clearance_summary()
-    merged_df = get_merged_bill_receipt_reconciliation()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        f_m = executor.submit(get_merged_bill_receipt_reconciliation)
+        f_c = executor.submit(get_all_consumer_accounts)
+        merged_df = f_m.result()
+        consumers_df = f_c.result()
+    summary_df = get_month_wise_bill_clearance_summary(merged_df=merged_df, consumers_df=consumers_df)
     
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -426,6 +473,6 @@ def download_month_wise_excel():
 @router.get("/download-month-wise-csv")
 def download_month_wise_csv():
     summary_df = get_month_wise_bill_clearance_summary()
-    csv_bytes = summary_df.to_csv(index=False).encode("utf-8")
+    csv_bytes = _sanitize_df_for_export(summary_df).to_csv(index=False).encode("utf-8")
     headers = {"Content-Disposition": 'attachment; filename="SRTPL_Month_Wise_Clearance_Summary.csv"'}
     return Response(content=csv_bytes, media_type="text/csv", headers=headers)

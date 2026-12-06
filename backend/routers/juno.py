@@ -1,5 +1,6 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, UploadFile, File, Header, HTTPException
 import hashlib
+import hmac
 import sys
 import os
 import tempfile
@@ -11,7 +12,7 @@ APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "a
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-from core.db_sync import log_audit_event
+from core.db_sync import invalidate_db_caches, log_audit_event
 from core.supabase_manager import get_supabase_client
 from core.live_pipeline import execute_live_juno_ingestion
 
@@ -465,12 +466,17 @@ async def import_juno_multi_files(
 
 @router.post("/reset")
 @router.delete("/batches")
-def reset_all_juno_data() -> dict[str, Any]:
+def reset_all_juno_data(x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
     """
     Wipes all Juno telemetry reading data, import tracking, batches, and deduplication hashes
     across memory and Supabase cloud (if connected).
-    Zero SQLite reliance. Preserves all master assets and toll plazas.
+    Requires X-Admin-Token when ADMIN_TOKEN is configured in server environment.
     """
+    expected_token = os.getenv("ADMIN_TOKEN", "").strip()
+    if expected_token:
+        if not x_admin_token or not hmac.compare_digest(x_admin_token.strip(), expected_token):
+            raise HTTPException(status_code=401, detail="Admin authentication required for destructive reset.")
+
     from core.live_pipeline import clear_local_ingestion_hashes
     from backend.services.energy_command_store import clear_runtime_readings
     from core.supabase_manager import get_supabase_client
@@ -505,12 +511,7 @@ def reset_all_juno_data() -> dict[str, Any]:
         except Exception:
             pass
 
-    return {
-        "status": "SUCCESS",
-        "message": "All Juno reading data, batches, and deduplication hashes successfully wiped from memory and Supabase.",
-        "supabase_wiped": supabase_wiped,
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    }
+    invalidate_db_caches()
 
     return {
         "status": "SUCCESS",

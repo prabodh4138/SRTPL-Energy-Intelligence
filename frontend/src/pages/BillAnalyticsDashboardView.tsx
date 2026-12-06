@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import {
   IndianRupee,
@@ -62,27 +62,47 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
   // Deep-dive subtab
   const [detailTab, setDetailTab] = useState<'consumers' | 'risks' | 'clearance' | 'budgets' | 'audit'>('consumers');
 
-  const fetchAnalytics = async () => {
+  const abortRef = useRef<AbortController | null>(null);
+
+  const fetchAnalytics = async (forceRefresh = false) => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getBillAnalytics({
-        toll_plaza: plaza,
-        bill_type: billType,
-        bill_month: billMonth,
-        consumer_scope: scope,
-        payment_status: paymentStatus,
-      });
-      setData(res);
+      const res = await api.getBillAnalytics(
+        {
+          toll_plaza: plaza,
+          bill_type: billType,
+          bill_month: billMonth,
+          consumer_scope: scope,
+          payment_status: paymentStatus,
+          refresh: forceRefresh,
+        },
+        controller.signal
+      );
+      if (!controller.signal.aborted) {
+        setData(res);
+      }
     } catch (e: any) {
+      if (e?.name === 'AbortError') return;
       setError(e?.message || 'Failed to load Energy Bill Analytics');
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    fetchAnalytics();
+    fetchAnalytics(false);
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [plaza, billType, billMonth, scope, paymentStatus]);
 
   const resetFilters = () => {
@@ -157,7 +177,7 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
               Export Unified Excel
             </button>
             <button
-              onClick={fetchAnalytics}
+              onClick={() => fetchAnalytics(true)}
               disabled={loading}
               className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition cursor-pointer"
             >

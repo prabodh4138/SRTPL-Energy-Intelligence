@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from dotenv import dotenv_values, load_dotenv
@@ -11,6 +12,30 @@ if ENV_PATH.exists():
     load_dotenv(ENV_PATH)
 else:
     load_dotenv()
+
+_DOTENV_LOCK = threading.Lock()
+_DOTENV_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+
+
+def _read_dotenv_cached(env_file: Path) -> dict[str, str]:
+    """Read .env values with mtime_ns caching to avoid repeated disk I/O per DB call."""
+    if not env_file.exists():
+        return {}
+    try:
+        mtime_ns = env_file.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+    key = str(env_file)
+    with _DOTENV_LOCK:
+        cached = _DOTENV_CACHE.get(key)
+        if cached and cached[0] == mtime_ns and mtime_ns >= 0:
+            return cached[1]
+    raw_vals = dotenv_values(env_file)
+    parsed = {k: str(v).strip() for k, v in raw_vals.items() if v}
+    if mtime_ns >= 0:
+        with _DOTENV_LOCK:
+            _DOTENV_CACHE[key] = (mtime_ns, parsed)
+    return parsed
 
 
 def extract_jwt_ref(token: str) -> str | None:
@@ -59,10 +84,7 @@ def resolve_supabase_credentials(root_dir: Path | None = None) -> tuple[str, str
     Prevents unrelated OS-level JWT keys (different project `ref`) from shadowing matching project credentials.
     """
     env_file = (root_dir or ROOT) / ".env"
-    dotenv_vals: dict[str, str] = {}
-    if env_file.exists():
-        raw_vals = dotenv_values(env_file)
-        dotenv_vals = {k: str(v).strip() for k, v in raw_vals.items() if v}
+    dotenv_vals = _read_dotenv_cached(env_file)
 
     st_vals = _read_st_secrets()
 
