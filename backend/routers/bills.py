@@ -18,12 +18,15 @@ if APP_DIR not in sys.path:
 
 from bill_extractor.extractor_main_full import extract_energy_bill_full
 from bill_extractor.extractor_md_full import extract_md_bill_data
-from bill_extractor.extractor_receipt_full import extract_energy_receipt_data
+from bill_extractor.extractor_receipt_full import extract_energy_receipt_data, normalize_bill_month
 from bill_extractor.merge_clean_core import merge_and_clean_dataframes
 from bill_extractor.verifier import verify_bill_calculations
 from bill_extractor.zip_handler import extract_pdfs_from_inputs
 
+from core.supabase_manager import get_supabase_client
 from core.db_sync import (
+    _IN_MEMORY_PAYMENT_RECEIPTS,
+    _IN_MEMORY_UPLOADED_BILLS,
     get_all_energy_bills,
     get_official_bill_register,
     get_bill_review_queue,
@@ -32,9 +35,12 @@ from core.db_sync import (
     void_posted_bill,
     delete_held_draft,
     save_energy_bill,
+    update_energy_bill,
+    delete_energy_bill,
     save_payment_receipt,
     get_existing_bill_numbers,
     get_existing_receipt_numbers,
+    get_consumer_mapping_dict,
     get_receipt_reconciliation,
     allocate_receipt_to_bill,
     move_to_rejected_bucket,
@@ -613,6 +619,50 @@ def get_receipts():
 
 @router.post("/receipts/allocate")
 def allocate_receipt(payload: AllocateReceiptPayload):
+    client = get_supabase_client()
+    if client:
+        # Resolve required NOT NULL columns (consumer_account_no, bill_month) for public.receipt_allocations
+        consumer_no = ""
+        bill_month = ""
+        try:
+            b_res = client.table("energy_bills").select("consumer_account_no, bill_month").eq("bill_number", payload.bill_number).limit(1).execute()
+            if b_res.data:
+                consumer_no = str(b_res.data[0].get("consumer_account_no") or "").strip()
+                bill_month = str(b_res.data[0].get("bill_month") or "").strip()
+        except Exception:
+            pass
+        if not consumer_no or not bill_month:
+            try:
+                r_res = client.table("payment_receipts").select("consumer_no, account_no, bill_month").eq("receipt_no", payload.receipt_no).limit(1).execute()
+                if r_res.data:
+                    consumer_no = consumer_no or str(r_res.data[0].get("consumer_no") or r_res.data[0].get("account_no") or "").strip()
+                    bill_month = bill_month or str(r_res.data[0].get("bill_month") or "").strip()
+            except Exception:
+                pass
+        try:
+            client.table("receipt_allocations").insert({
+                "receipt_no": payload.receipt_no,
+                "bill_number": payload.bill_number,
+                "consumer_account_no": consumer_no or "UNKNOWN",
+                "bill_month": bill_month or "UNKNOWN",
+                "allocated_amount": float(payload.allocation_amount),
+            }).execute()
+            log_audit_event(
+                "RECEIPT_ALLOCATED",
+                f"Receipt {payload.receipt_no} allocated ₹{payload.allocation_amount:,.2f} to Bill {payload.bill_number}",
+                "RECEIPT",
+                payload.receipt_no,
+                "ALLOCATED",
+            )
+            return {
+                "status": "SUCCESS",
+                "receipt_no": payload.receipt_no,
+                "bill_number": payload.bill_number,
+                "allocated_amount": payload.allocation_amount,
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to allocate receipt: {exc}") from exc
+
     res = allocate_receipt_to_bill(
         payload.receipt_no,
         payload.bill_number,
@@ -620,3 +670,433 @@ def allocate_receipt(payload: AllocateReceiptPayload):
         payload.notes,
     )
     return res
+
+
+# ---------------------------------------------------------------------------
+# FULL ENERGY BILLS & RECEIPTS CRUD ENDPOINTS (View / Add / Modify / Delete)
+# ---------------------------------------------------------------------------
+
+EXACT_ENERGY_BILL_COLUMNS = {
+    "source_filename", "consumer_account_no", "consumer_id", "old_consumer_no",
+    "bill_number", "bill_month", "bill_period", "bill_days", "meter_sl_no",
+    "meter_rent_count", "security_deposit", "tariff_category", "division",
+    "sub_division", "section", "slab_normal_kwh", "slab_peak_kwh", "slab_solar_kwh",
+    "energy_charges", "dps_rs", "current_total", "total_amount_payable",
+    "cal_energy_charges", "diff_energy_charges", "cal_electricity_charges",
+    "diff_electricity_charges", "cal_current_total", "diff_current_total",
+    "verification_status", "bill_issue_date", "due_date", "rebate_date",
+    "tariff_type", "md_kw", "md_kva", "demand_charge", "tod_incentive",
+    "tod_surcharge", "electricity_charges", "electricity_duty", "meter_rent",
+    "customer_service_charge", "prompt_rebate", "net_after_rebate", "is_edited",
+    "edited_by", "edited_at", "edit_notes", "superseded_by_bill_number",
+    "is_voided", "void_reason", "toll_plaza_id", "bill_type", "consumer_scope",
+    "sanctioned_load_kw", "contract_demand", "md", "cuml_md_kva", "cuml_md_kw",
+    "bill_basis", "net_payable_amount_before_rbt_dt_rs", "net_payable_amount_after_rbt_dt_rs",
+}
+
+EXACT_RECEIPT_COLUMNS = {
+    "receipt_no", "consumer_no", "account_no", "consumer_name",
+    "collections_date", "amount_paid", "payment_type", "transaction_id",
+    "bill_month", "category", "source_pdf",
+}
+
+
+class BillCrudPayload(BaseModel):
+    bill_number: str | None = None
+    consumer_account_no: str | None = None
+    toll_plaza_id: str | None = None
+    bill_type: str | None = None
+    consumer_scope: str | None = None
+    bill_month: str | None = None
+    bill_period: str | None = None
+    bill_days: str | None = None
+    bill_basis: str | None = None
+    bill_issue_date: str | None = None
+    due_date: str | None = None
+    rebate_date: str | None = None
+    meter_sl_no: str | None = None
+    contract_demand: str | None = None
+    sanctioned_load_kw: float | None = None
+    security_deposit: float | None = None
+    md: float | None = None
+    md_kw: float | None = None
+    md_kva: float | None = None
+    cuml_md_kw: float | None = None
+    cuml_md_kva: float | None = None
+    tariff_category: str | None = None
+    division: str | None = None
+    sub_division: str | None = None
+    section: str | None = None
+    slab_normal_kwh: float | None = None
+    slab_peak_kwh: float | None = None
+    slab_solar_kwh: float | None = None
+    total_billed_kwh: float | None = None
+    energy_charges: float | None = None
+    demand_charge: float | None = None
+    tod_incentive: float | None = None
+    tod_surcharge: float | None = None
+    electricity_charges: float | None = None
+    electricity_duty: float | None = None
+    meter_rent: float | None = None
+    customer_service_charge: float | None = None
+    dps_rs: float | None = None
+    current_total: float | None = None
+    prompt_rebate: float | None = None
+    net_payable_amount_before_rbt_dt_rs: float | None = None
+    net_payable_amount_after_rbt_dt_rs: float | None = None
+    total_amount_payable: float | None = None
+    verification_status: str | None = None
+    source_filename: str | None = None
+    is_voided: bool | None = None
+    void_reason: str | None = None
+    edited_by: str = "admin@srtpl.com"
+    edit_notes: str = ""
+
+
+class BulkBillDeletePayload(BaseModel):
+    bill_numbers: list[str]
+    reason: str = "Deleted from CRUD Manager"
+
+
+class ReceiptCrudPayload(BaseModel):
+    receipt_no: str | None = None
+    consumer_no: str | None = None
+    account_no: str | None = None
+    consumer_name: str | None = None
+    collections_date: str | None = None
+    amount_paid: float | None = None
+    payment_type: str | None = None
+    transaction_id: str | None = None
+    bill_month: str | None = None
+    category: str | None = None
+    source_pdf: str | None = None
+
+
+def _build_bill_db_record(data: dict[str, Any], consumer_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Normalize a manual/edited energy bill dict to exact Supabase `public.energy_bills` columns."""
+    ac = str(data.get("consumer_account_no") or "").strip()
+    meta = consumer_map.get(ac, {})
+
+    b_type = str(data.get("bill_type") or meta.get("bill_type") or "LT").strip().upper()
+    plaza = str(data.get("toll_plaza_id") or meta.get("toll_plaza_id") or "TP01").strip().upper()
+    scope = str(data.get("consumer_scope") or meta.get("consumer_scope") or ("PLAZA" if b_type == "HT" else "HIGHWAY")).strip().upper()
+
+    # If user supplied total_billed_kwh directly while leaving slab breakdowns empty, map to slab_normal_kwh
+    s_norm = _clean_kpi_num(data.get("slab_normal_kwh"), 0.0)
+    s_peak = _clean_kpi_num(data.get("slab_peak_kwh"), 0.0)
+    s_sol = _clean_kpi_num(data.get("slab_solar_kwh"), 0.0)
+    tot_kwh_req = data.get("total_billed_kwh")
+    if tot_kwh_req is not None and s_peak == 0.0 and s_sol == 0.0:
+        s_norm = _clean_kpi_num(tot_kwh_req, s_norm)
+
+    payable = _clean_kpi_num(
+        data.get("total_amount_payable")
+        if data.get("total_amount_payable") is not None
+        else data.get("net_payable_amount_before_rbt_dt_rs"),
+        0.0,
+    )
+    before_rbt = _clean_kpi_num(data.get("net_payable_amount_before_rbt_dt_rs"), payable) or payable
+    rebate = _clean_kpi_num(data.get("prompt_rebate"), 0.0)
+    after_rbt = data.get("net_payable_amount_after_rbt_dt_rs")
+    if after_rbt is None:
+        after_rbt = max(0.0, before_rbt - rebate) if rebate > 0 else before_rbt
+    else:
+        after_rbt = _clean_kpi_num(after_rbt, 0.0)
+
+    curr_tot = _clean_kpi_num(data.get("current_total"), payable) or payable
+    bm_raw = str(data.get("bill_month") or "").strip()
+    bm_norm = normalize_bill_month(bm_raw) if bm_raw else bm_raw
+
+    rec = {
+        **data,
+        "consumer_account_no": ac,
+        "toll_plaza_id": plaza,
+        "bill_type": b_type,
+        "consumer_scope": scope,
+        "bill_month": bm_norm or bm_raw,
+        "slab_normal_kwh": round(s_norm, 2),
+        "slab_peak_kwh": round(s_peak, 2),
+        "slab_solar_kwh": round(s_sol, 2),
+        "total_amount_payable": round(payable, 2),
+        "net_payable_amount_before_rbt_dt_rs": round(before_rbt, 2),
+        "net_payable_amount_after_rbt_dt_rs": round(after_rbt, 2),
+        "net_after_rebate": round(after_rbt, 2),
+        "current_total": round(curr_tot, 2),
+        "source_filename": str(data.get("source_filename") or "Manual_Entry_CRUD"),
+        "bill_basis": str(data.get("bill_basis") or "ACTUAL").strip().upper(),
+        "verification_status": str(data.get("verification_status") or "MANUALLY_VERIFIED").strip().upper(),
+        "is_voided": bool(data.get("is_voided", False)),
+    }
+    return {k: v for k, v in rec.items() if k in EXACT_ENERGY_BILL_COLUMNS and v is not None}
+
+
+@router.post("/register")
+def create_bill_record(payload: BillCrudPayload):
+    """Create a new Energy Bill record directly in Supabase `public.energy_bills`."""
+    bill_no = (payload.bill_number or "").strip()
+    if not bill_no:
+        raise HTTPException(status_code=400, detail="Bill Number is required.")
+    if not (payload.consumer_account_no or "").strip():
+        raise HTTPException(status_code=400, detail="Consumer Account No. is required.")
+    if not (payload.bill_month or "").strip():
+        raise HTTPException(status_code=400, detail="Bill Month is required (e.g. 09/2026).")
+
+    existing = get_existing_bill_numbers()
+    if bill_no in existing:
+        raise HTTPException(status_code=409, detail=f"Bill #{bill_no} already exists in the register.")
+
+    raw = payload.model_dump(exclude_none=True)
+    consumer_map = get_consumer_mapping_dict()
+    record = _build_bill_db_record(raw, consumer_map)
+    record["bill_number"] = bill_no
+    record["is_edited"] = False
+
+    client = get_supabase_client()
+    if client:
+        try:
+            res = client.table("energy_bills").insert(record).execute()
+            saved = res.data[0] if res.data else record
+            _IN_MEMORY_UPLOADED_BILLS[bill_no] = saved
+            log_audit_event("BILL_CREATED", f"Added Bill #{bill_no} (A/C {record['consumer_account_no']}, ₹{record['total_amount_payable']:,.2f})", "BILL", bill_no, "CREATED")
+            return {"status": "CREATED", "bill_number": bill_no, "cloud_synced": True, "bill": saved}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to insert bill in Supabase: {exc}") from exc
+
+    res = save_energy_bill(record, prevent_duplicates=True)
+    return {"status": "CREATED", "bill_number": bill_no, "cloud_synced": False, "bill": res}
+
+
+@router.post("/register/bulk-delete")
+def bulk_delete_bills(payload: BulkBillDeletePayload):
+    """Delete multiple bills from `public.energy_bills` and clean allocations."""
+    targets = [str(b).strip() for b in payload.bill_numbers if str(b).strip()]
+    if not targets:
+        raise HTTPException(status_code=400, detail="No bill numbers specified.")
+
+    client = get_supabase_client()
+    deleted = 0
+    if client:
+        try:
+            client.table("receipt_allocations").delete().in_("bill_number", targets).execute()
+        except Exception:
+            pass
+        try:
+            res = client.table("energy_bills").delete().in_("bill_number", targets).execute()
+            deleted = len(res.data) if res.data else len(targets)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed bulk delete in Supabase: {exc}") from exc
+
+    for bno in targets:
+        _IN_MEMORY_UPLOADED_BILLS.pop(bno, None)
+    log_audit_event("BILLS_BULK_DELETED", f"Deleted {len(targets)} bills: {', '.join(targets[:5])}", "BILL", "BULK", "DELETED")
+    return {"status": "DELETED", "deleted_count": deleted, "bill_numbers": targets}
+
+
+@router.get("/register/{bill_number}")
+def get_single_bill(bill_number: str):
+    """Fetch a single Energy Bill with reconciliation and payment fields."""
+    reg_df = get_official_bill_register()
+    if not reg_df.empty and "bill_number" in reg_df.columns:
+        match = reg_df[reg_df["bill_number"].astype(str).str.strip() == bill_number.strip()]
+        if not match.empty:
+            row = match.iloc[0].to_dict()
+            # Clean NaN for JSON
+            clean_row = {k: (None if pd.isna(v) else v) for k, v in row.items()}
+            return {"status": "SUCCESS", "bill": clean_row}
+    raise HTTPException(status_code=404, detail=f"Bill #{bill_number} not found.")
+
+
+@router.put("/register/{bill_number}")
+def update_bill_record(bill_number: str, payload: BillCrudPayload):
+    """Modify an existing Energy Bill in Supabase `public.energy_bills` preserving unedited fields."""
+    from datetime import datetime, timezone
+
+    client = get_supabase_client()
+    existing_row: dict[str, Any] = {}
+    if client:
+        res = client.table("energy_bills").select("*").eq("bill_number", bill_number).limit(1).execute()
+        if res.data:
+            existing_row = dict(res.data[0])
+    if not existing_row:
+        all_df = get_all_energy_bills()
+        if not all_df.empty and "bill_number" in all_df.columns:
+            m = all_df[all_df["bill_number"].astype(str).str.strip() == bill_number]
+            if not m.empty:
+                existing_row = {k: (None if pd.isna(v) else v) for k, v in m.iloc[0].to_dict().items()}
+
+    if not existing_row:
+        raise HTTPException(status_code=404, detail=f"Bill #{bill_number} not found.")
+
+    patch = payload.model_dump(exclude_none=True)
+    patch.pop("edited_by", None)
+    patch.pop("edit_notes", None)
+
+    merged = {**existing_row, **patch, "bill_number": bill_number}
+    consumer_map = get_consumer_mapping_dict()
+    record = _build_bill_db_record(merged, consumer_map)
+    record["bill_number"] = bill_number
+    record["is_edited"] = True
+    record["edited_by"] = payload.edited_by or "admin@srtpl.com"
+    record["edited_at"] = datetime.now(timezone.utc).isoformat()
+    if payload.edit_notes:
+        record["edit_notes"] = payload.edit_notes
+
+    if client:
+        try:
+            upd = client.table("energy_bills").update(record).eq("bill_number", bill_number).execute()
+            saved = upd.data[0] if upd.data else record
+            _IN_MEMORY_UPLOADED_BILLS[bill_number] = saved
+            log_audit_event("BILL_UPDATED", f"Modified Bill #{bill_number} ({payload.edit_notes or 'CRUD edit'})", "BILL", bill_number, "UPDATED")
+            return {"status": "UPDATED", "bill_number": bill_number, "cloud_synced": True, "bill": saved}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to update bill in Supabase: {exc}") from exc
+
+    return update_energy_bill(bill_number, merged, edited_by=payload.edited_by, edit_notes=payload.edit_notes)
+
+
+@router.delete("/register/{bill_number}")
+def delete_bill_record(bill_number: str):
+    """Permanently delete a bill from Supabase `public.energy_bills` and cleanup allocations."""
+    client = get_supabase_client()
+    if client:
+        try:
+            client.table("receipt_allocations").delete().eq("bill_number", bill_number).execute()
+        except Exception:
+            pass
+        try:
+            res = client.table("energy_bills").delete().eq("bill_number", bill_number).execute()
+            if not res.data:
+                raise HTTPException(status_code=404, detail=f"Bill #{bill_number} not found in database.")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to delete bill: {exc}") from exc
+
+    delete_energy_bill(bill_number)
+    log_audit_event("BILL_DELETED", f"Deleted Bill #{bill_number} permanently", "BILL", bill_number, "DELETED")
+    return {"status": "DELETED", "bill_number": bill_number, "cloud_synced": bool(client)}
+
+
+@router.post("/receipts")
+def create_receipt_record(payload: ReceiptCrudPayload):
+    """Create/add a new Payment Receipt directly into Supabase `public.payment_receipts`."""
+    r_no = (payload.receipt_no or "").strip()
+    if not r_no:
+        raise HTTPException(status_code=400, detail="Receipt Number is required.")
+    if payload.amount_paid is None or payload.amount_paid < 0:
+        raise HTTPException(status_code=400, detail="Valid non-negative amount_paid is required.")
+
+    if r_no in get_existing_receipt_numbers():
+        raise HTTPException(status_code=409, detail=f"Receipt #{r_no} already exists.")
+
+    bm_raw = (payload.bill_month or "").strip()
+    bm_norm = normalize_bill_month(bm_raw) if bm_raw else ""
+
+    record = {
+        "receipt_no": r_no,
+        "consumer_no": (payload.consumer_no or payload.account_no or "").strip(),
+        "account_no": (payload.account_no or payload.consumer_no or "").strip(),
+        "consumer_name": (payload.consumer_name or "SRTPL").strip(),
+        "collections_date": (payload.collections_date or "").strip(),
+        "amount_paid": round(float(payload.amount_paid), 2),
+        "payment_type": (payload.payment_type or "ONLINE").strip().upper(),
+        "transaction_id": (payload.transaction_id or "").strip(),
+        "bill_month": bm_norm or bm_raw,
+        "category": (payload.category or "PUBLIC LIGHT").strip(),
+        "source_pdf": (payload.source_pdf or "Manual_Entry_CRUD").strip(),
+    }
+
+    client = get_supabase_client()
+    if client:
+        try:
+            ins = client.table("payment_receipts").insert(record).execute()
+            saved = ins.data[0] if ins.data else record
+            _IN_MEMORY_PAYMENT_RECEIPTS[r_no] = saved
+            log_audit_event("RECEIPT_CREATED", f"Added Receipt #{r_no} (₹{record['amount_paid']:,.2f}, A/C {record['consumer_no']})", "RECEIPT", r_no, "CREATED")
+            return {"status": "CREATED", "receipt_no": r_no, "cloud_synced": True, "receipt": saved}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to save receipt in Supabase: {exc}") from exc
+
+    save_payment_receipt(record, prevent_duplicates=True)
+    return {"status": "CREATED", "receipt_no": r_no, "cloud_synced": False, "receipt": record}
+
+
+@router.put("/receipts/{receipt_no}")
+def update_receipt_record(receipt_no: str, payload: ReceiptCrudPayload):
+    """Modify an existing Payment Receipt in Supabase `public.payment_receipts`."""
+    client = get_supabase_client()
+    patch = {k: v for k, v in payload.model_dump(exclude_none=True).items() if k in EXACT_RECEIPT_COLUMNS}
+    patch.pop("receipt_no", None)
+
+    if "bill_month" in patch and patch["bill_month"]:
+        patch["bill_month"] = normalize_bill_month(str(patch["bill_month"]).strip()) or str(patch["bill_month"]).strip()
+    if "amount_paid" in patch and patch["amount_paid"] is not None:
+        patch["amount_paid"] = round(float(patch["amount_paid"]), 2)
+    if "payment_type" in patch and patch["payment_type"]:
+        patch["payment_type"] = str(patch["payment_type"]).strip().upper()
+
+    if not patch:
+        raise HTTPException(status_code=400, detail="No update fields supplied.")
+
+    if client:
+        try:
+            upd = client.table("payment_receipts").update(patch).eq("receipt_no", receipt_no).execute()
+            if not upd.data:
+                raise HTTPException(status_code=404, detail=f"Receipt #{receipt_no} not found.")
+            saved = upd.data[0]
+            _IN_MEMORY_PAYMENT_RECEIPTS[receipt_no] = saved
+            log_audit_event("RECEIPT_UPDATED", f"Updated Receipt #{receipt_no}", "RECEIPT", receipt_no, "UPDATED")
+            return {"status": "UPDATED", "receipt_no": receipt_no, "cloud_synced": True, "receipt": saved}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to update receipt: {exc}") from exc
+
+    raise HTTPException(status_code=503, detail="Supabase connection unavailable.")
+
+
+@router.delete("/receipts/{receipt_no}")
+def delete_receipt_record(receipt_no: str):
+    """Delete a Payment Receipt from Supabase `public.payment_receipts` (allocations cascade cleanly)."""
+    client = get_supabase_client()
+    if client:
+        try:
+            res = client.table("payment_receipts").delete().eq("receipt_no", receipt_no).execute()
+            if not res.data:
+                raise HTTPException(status_code=404, detail=f"Receipt #{receipt_no} not found.")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to delete receipt: {exc}") from exc
+
+    _IN_MEMORY_PAYMENT_RECEIPTS.pop(receipt_no, None)
+    log_audit_event("RECEIPT_DELETED", f"Deleted Receipt #{receipt_no}", "RECEIPT", receipt_no, "DELETED")
+    return {"status": "DELETED", "receipt_no": receipt_no, "cloud_synced": bool(client)}
+
+
+@router.get("/allocations")
+def list_receipt_allocations():
+    """List explicit receipt-to-bill allocations from Supabase `public.receipt_allocations`."""
+    client = get_supabase_client()
+    if not client:
+        return {"count": 0, "allocations": []}
+    try:
+        res = client.table("receipt_allocations").select("*").order("created_at", desc=True).execute()
+        rows = res.data or []
+        return {"count": len(rows), "allocations": rows}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to list allocations: {exc}") from exc
+
+
+@router.delete("/allocations/{allocation_id}")
+def delete_receipt_allocation(allocation_id: str):
+    """Remove an explicit receipt allocation entry from `public.receipt_allocations`."""
+    client = get_supabase_client()
+    if not client:
+        raise HTTPException(status_code=503, detail="Supabase connection unavailable.")
+    try:
+        client.table("receipt_allocations").delete().eq("allocation_id", allocation_id).execute()
+        log_audit_event("ALLOCATION_DELETED", f"Deleted receipt allocation {allocation_id}", "ALLOCATION", allocation_id, "DELETED")
+        return {"status": "DELETED", "allocation_id": allocation_id}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to delete allocation: {exc}") from exc

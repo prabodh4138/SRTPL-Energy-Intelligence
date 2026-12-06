@@ -1,26 +1,19 @@
 import React from 'react';
 import {
   LayoutDashboard,
-  Zap,
-  Layers,
+  BarChart3,
+  Edit3,
   UploadCloud,
-  ShieldAlert,
-  Archive,
   FileCheck2,
   FileSpreadsheet,
-  AlertTriangle,
+  ReceiptText,
   X,
   ShieldCheck,
 } from 'lucide-react';
 
 export type ModuleKey =
-  | 'energy-overview'
-  | 'readings'
-  | 'asset-master'
-  | 'energy-import'
-  | 'exceptions'
-  | 'energy-exports'
-  | 'analytics'
+  | 'bill-analytics'
+  | 'bills-crud'
   | 'bills'
   | 'juno'
   | 'reports'
@@ -34,14 +27,9 @@ interface SidebarProps {
   onCloseMobile?: () => void;
 }
 
-export const ENERGY_MODULES: { id: ModuleKey; label: string; number: string; icon: React.FC<{ className?: string }> }[] = [
-  { id: 'energy-overview', label: 'Energy Overview', number: '1', icon: LayoutDashboard },
-  { id: 'readings', label: 'Readings & Monitoring', number: '2', icon: Zap },
-  { id: 'asset-master', label: 'Asset Master Inventory', number: '3', icon: Layers },
-  { id: 'energy-import', label: 'Energy Import Wizard', number: '4', icon: UploadCloud },
-  { id: 'exceptions', label: 'Exception Center', number: '5', icon: ShieldAlert },
-  { id: 'energy-exports', label: 'Exports & Backup', number: '6', icon: Archive },
-  { id: 'analytics', label: 'Analytics', number: '7', icon: AlertTriangle },
+export const BILLING_MODULES: { id: ModuleKey; label: string; number: string; icon: React.FC<{ className?: string }> }[] = [
+  { id: 'bill-analytics', label: 'Bill Analytics Dashboard', number: '1', icon: BarChart3 },
+  { id: 'bills-crud', label: 'Bills & Receipts CRUD', number: '2', icon: Edit3 },
 ];
 
 export const PROTECTED_MODULES: { id: ModuleKey; label: string; tag: string; icon: React.FC<{ className?: string }> }[] = [
@@ -70,11 +58,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="h-16 px-5 border-b border-slate-800 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-emerald-600 via-teal-500 to-sky-500 flex items-center justify-center text-white shadow-lg shadow-emerald-950/40">
-            <Zap className="w-5 h-5" />
+            <ReceiptText className="w-5 h-5" />
           </div>
           <div>
-            <span className="font-extrabold text-sm text-slate-100 tracking-wide block">SRTPL ENERGY</span>
-            <span className="block text-[10px] text-emerald-400 font-bold tracking-wider uppercase">Command Center</span>
+            <span className="font-extrabold text-sm text-slate-100 tracking-wide block">SRTPL BILLING</span>
+            <span className="block text-[10px] text-emerald-400 font-bold tracking-wider uppercase">Bills &amp; Receipts</span>
           </div>
         </div>
 
@@ -92,17 +80,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Navigation Modules */}
       <div className="p-3.5 flex-1 space-y-4 overflow-y-auto">
-        {/* Section 1: In-Scope Energy Command Center */}
+        {/* Section 1: Energy Bills & Receipts Intelligence & CRUD */}
         <div>
           <div className="px-3 py-1.5 text-[10px] font-bold tracking-wider uppercase text-emerald-400/90 flex items-center justify-between">
-            <span>Energy Command Center</span>
+            <span>Energy Bills &amp; Receipts</span>
             <span className="px-1.5 py-0.2 rounded bg-emerald-500/10 text-[9px] font-mono border border-emerald-500/20">
-              Active Scope
+              Active Suite
             </span>
           </div>
 
           <div className="space-y-1 mt-1">
-            {ENERGY_MODULES.map((item) => {
+            {BILLING_MODULES.map((item) => {
               const Icon = item.icon;
               const isActive = activeModule === item.id;
               return (
@@ -168,7 +156,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-slate-300">Corridor Plazas</span>
-            <span className="text-[9px] font-mono text-slate-400">Trusted Access</span>
+            <span className="text-[9px] font-mono text-slate-400">60 Accounts</span>
           </div>
           <div className="flex gap-1.5 mt-1.5 text-[10px] text-slate-400">
             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-emerald-400 font-mono font-bold">TP01</span>
@@ -177,7 +165,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
           <div className="text-[10px] text-slate-500 mt-2 flex items-center gap-1">
             <ShieldCheck className="w-3 h-3 text-emerald-400" />
-            <span>Single Designated User Console</span>
+            <span>Supabase Cloud Audited</span>
           </div>
         </div>
       </div>

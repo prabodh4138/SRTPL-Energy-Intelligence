@@ -1,43 +1,39 @@
 import React, { useState } from 'react';
-import { Sidebar, ModuleKey, ENERGY_MODULES, PROTECTED_MODULES } from './components/Sidebar';
+import { Sidebar, ModuleKey, BILLING_MODULES, PROTECTED_MODULES } from './components/Sidebar';
 import { Header } from './components/Header';
 
-// In-Scope Energy Command Center Modules
-import { EnergyOverviewView } from './pages/EnergyOverviewView';
-import { EnergyReadingsView } from './pages/EnergyReadingsView';
-import { AssetMasterView } from './pages/AssetMasterView';
-import { EnergyImportView } from './pages/EnergyImportView';
-import { ExceptionManagementView } from './pages/ExceptionManagementView';
-import { EnergyExportsBackupView } from './pages/EnergyExportsBackupView';
-import { AnalyticsView } from './pages/AnalyticsView';
+// Core Energy Bills & Receipts Analytics + Full CRUD Suite
+import { BillAnalyticsDashboardView } from './pages/BillAnalyticsDashboardView';
+import { BillsReceiptsCrudView } from './pages/BillsReceiptsCrudView';
 
-// Preserved & Protected Modules (Scope Freeze)
+// Preserved & Protected Modules (Untouched)
 import { DashboardView } from './pages/DashboardView';
-import { ReadingView } from './pages/ReadingView';
 import { ValidationView } from './pages/ValidationView';
 import { JunoImportView } from './pages/JunoImportView';
 import { BillReconciliationView } from './pages/BillReconciliationView';
 import { ReportsView } from './pages/ReportsView';
 
 import {
-  LayoutDashboard,
-  Zap,
-  Layers,
-  UploadCloud,
-  ShieldAlert,
-  Archive,
+  BarChart3,
+  Edit3,
   FileCheck2,
-  FileSpreadsheet,
+  LayoutDashboard,
   Menu,
 } from 'lucide-react';
 
 export function App() {
-  const [activeModule, setActiveModule] = useState<ModuleKey>('energy-overview');
+  const [activeModule, setActiveModule] = useState<ModuleKey>('bill-analytics');
+  const [crudInitialTab, setCrudInitialTab] = useState<'bills' | 'receipts' | 'consumers' | 'budgets'>('bills');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
-  const allModules = [...ENERGY_MODULES, ...PROTECTED_MODULES];
+  const allModules = [...BILLING_MODULES, ...PROTECTED_MODULES];
   const currentModuleTitle =
-    allModules.find((m) => m.id === activeModule)?.label || 'Energy Command Center';
+    allModules.find((m) => m.id === activeModule)?.label || 'Energy Bills & Receipts';
+
+  const navigateToCrud = (tab: 'bills' | 'receipts' | 'consumers' | 'budgets' = 'bills') => {
+    setCrudInitialTab(tab);
+    setActiveModule('bills-crud');
+  };
 
   return (
     <div className="flex min-h-screen bg-slate-950 text-slate-100 antialiased selection:bg-emerald-500 selection:text-slate-950 font-sans">
@@ -58,16 +54,13 @@ export function App() {
 
         {/* Responsive Content Container */}
         <main className="flex-1 p-3.5 sm:p-5 md:p-6 lg:p-8 max-w-7xl mx-auto w-full pb-24 lg:pb-8">
-          {/* Energy Command Center Modules (Active Scope) */}
-          {activeModule === 'energy-overview' && (
-            <EnergyOverviewView onNavigateToModule={(mod) => setActiveModule(mod as ModuleKey)} />
+          {/* Energy Bills & Receipts Analytics & CRUD Modules */}
+          {activeModule === 'bill-analytics' && (
+            <BillAnalyticsDashboardView onNavigateToCrud={navigateToCrud} />
           )}
-          {activeModule === 'readings' && <EnergyReadingsView />}
-          {activeModule === 'asset-master' && <AssetMasterView />}
-          {activeModule === 'energy-import' && <EnergyImportView />}
-          {activeModule === 'exceptions' && <ExceptionManagementView />}
-          {activeModule === 'energy-exports' && <EnergyExportsBackupView />}
-          {activeModule === 'analytics' && <AnalyticsView />}
+          {activeModule === 'bills-crud' && (
+            <BillsReceiptsCrudView initialTab={crudInitialTab} />
+          )}
 
           {/* Protected Modules (Preserved & Accessible) */}
           {activeModule === 'bills' && <BillReconciliationView />}
@@ -84,57 +77,39 @@ export function App() {
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 px-3 py-2 flex items-center justify-around shadow-2xl safe-area-bottom"
       >
         <button
-          onClick={() => setActiveModule('energy-overview')}
+          onClick={() => setActiveModule('bill-analytics')}
           className={`flex flex-col items-center gap-1 py-1 px-2 rounded-xl text-[10px] font-semibold transition ${
-            activeModule === 'energy-overview'
+            activeModule === 'bill-analytics'
               ? 'text-emerald-400 font-bold'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
           <div
             className={`p-1 rounded-lg ${
-              activeModule === 'energy-overview' ? 'bg-emerald-500/20 text-emerald-400' : ''
+              activeModule === 'bill-analytics' ? 'bg-emerald-500/20 text-emerald-400' : ''
             }`}
           >
-            <LayoutDashboard className="w-4 h-4" />
+            <BarChart3 className="w-4 h-4" />
           </div>
-          <span>Overview</span>
+          <span>Analytics</span>
         </button>
 
         <button
-          onClick={() => setActiveModule('readings')}
+          onClick={() => navigateToCrud('bills')}
           className={`flex flex-col items-center gap-1 py-1 px-2 rounded-xl text-[10px] font-semibold transition ${
-            activeModule === 'readings'
+            activeModule === 'bills-crud'
               ? 'text-emerald-400 font-bold'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
           <div
             className={`p-1 rounded-lg ${
-              activeModule === 'readings' ? 'bg-emerald-500/20 text-emerald-400' : ''
+              activeModule === 'bills-crud' ? 'bg-emerald-500/20 text-emerald-400' : ''
             }`}
           >
-            <Zap className="w-4 h-4" />
+            <Edit3 className="w-4 h-4" />
           </div>
-          <span>Readings</span>
-        </button>
-
-        <button
-          onClick={() => setActiveModule('exceptions')}
-          className={`flex flex-col items-center gap-1 py-1 px-2 rounded-xl text-[10px] font-semibold transition ${
-            activeModule === 'exceptions'
-              ? 'text-amber-400 font-bold'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          <div
-            className={`p-1 rounded-lg ${
-              activeModule === 'exceptions' ? 'bg-amber-500/20 text-amber-400' : ''
-            }`}
-          >
-            <ShieldAlert className="w-4 h-4" />
-          </div>
-          <span>Exceptions</span>
+          <span>CRUD</span>
         </button>
 
         <button
@@ -156,13 +131,31 @@ export function App() {
         </button>
 
         <button
+          onClick={() => setActiveModule('dashboard')}
+          className={`flex flex-col items-center gap-1 py-1 px-2 rounded-xl text-[10px] font-semibold transition ${
+            activeModule === 'dashboard'
+              ? 'text-sky-400 font-bold'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <div
+            className={`p-1 rounded-lg ${
+              activeModule === 'dashboard' ? 'bg-sky-500/20 text-sky-400' : ''
+            }`}
+          >
+            <LayoutDashboard className="w-4 h-4" />
+          </div>
+          <span>Dashboard</span>
+        </button>
+
+        <button
           onClick={() => setIsMobileMenuOpen(true)}
           className="flex flex-col items-center gap-1 py-1 px-2 rounded-xl text-[10px] font-semibold text-slate-400 hover:text-slate-200 transition"
         >
           <div className="p-1 rounded-lg hover:bg-slate-800">
             <Menu className="w-4 h-4" />
           </div>
-          <span>All Modules</span>
+          <span>Modules</span>
         </button>
       </nav>
     </div>

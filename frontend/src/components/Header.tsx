@@ -80,7 +80,7 @@ export const Header: React.FC<HeaderProps> = ({ currentModule, onToggleMobileMen
 
         <div className="min-w-0">
           <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-emerald-400 block truncate">
-            SRTPL Corridors · NHAI
+            SRTPL Energy Bills &amp; Receipts · NHAI
           </span>
           <h1 className="text-xs sm:text-base md:text-lg font-bold text-slate-100 truncate">
             {currentModule}

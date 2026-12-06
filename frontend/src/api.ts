@@ -454,259 +454,244 @@ export const api = {
     return res.json();
   },
 
-  // --- SRTPL Energy Command Center APIs ---
-  getEnergyOverview: async (plazaId = 'ALL', period = 'reviewed_baseline') => {
-    const params = new URLSearchParams({ plaza_id: plazaId, period });
-    const res = await fetch(`${getApiBase()}/energy/overview?${params}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  },
-
-  getEnergyAssets: async (plazaId?: string, sourceType?: string, search?: string) => {
-    const params = new URLSearchParams();
-    if (plazaId && plazaId !== 'ALL') params.append('plaza_id', plazaId);
-    if (sourceType && sourceType !== 'ALL') params.append('source_type', sourceType);
-    if (search) params.append('search', search);
-    const res = await fetch(`${getApiBase()}/energy/assets?${params}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  },
-
-  createEnergyAsset: async (payload: {
-    asset_code: string;
-    asset_name: string;
-    plaza_id: string;
-    source_type: string;
-    capacity_val: number;
-    capacity_unit?: string;
-    approval_reason: string;
-    actor?: string;
+  // --- SRTPL Energy Bills & Receipts Analytics + Full CRUD APIs ---
+  getBillAnalytics: async (filters?: {
+    toll_plaza?: string;
+    bill_type?: string;
+    bill_month?: string;
+    consumer_scope?: string;
+    payment_status?: string;
   }) => {
-    const res = await fetch(`${getApiBase()}/energy/assets`, {
+    const params = new URLSearchParams({
+      toll_plaza: filters?.toll_plaza || 'ALL',
+      bill_type: filters?.bill_type || 'ALL',
+      bill_month: filters?.bill_month || 'ALL',
+      consumer_scope: filters?.consumer_scope || 'ALL',
+      payment_status: filters?.payment_status || 'ALL',
+    });
+    const res = await fetch(`${getApiBase()}/bills/analytics?${params}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Failed to load analytics (HTTP ${res.status})`);
+    }
+    return await res.json();
+  },
+
+  getBillByNumber: async (billNumber: string) => {
+    const res = await fetch(`${getApiBase()}/bills/register/${encodeURIComponent(billNumber)}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Failed to fetch bill #${billNumber}`);
+    }
+    return await res.json();
+  },
+
+  createBill: async (payload: Record<string, any>) => {
+    const res = await fetch(`${getApiBase()}/bills/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Asset creation failed');
+      throw new Error(err.detail || 'Failed to create bill');
     }
     return await res.json();
   },
 
-  updateEnergyAsset: async (assetId: string, payload: {
-    asset_name?: string;
-    capacity_val?: number;
-    is_active?: boolean;
-    reason: string;
-    actor?: string;
-  }) => {
-    const res = await fetch(`${getApiBase()}/energy/assets/${encodeURIComponent(assetId)}`, {
+  updateBill: async (billNumber: string, payload: Record<string, any>) => {
+    const res = await fetch(`${getApiBase()}/bills/register/${encodeURIComponent(billNumber)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Asset update failed');
+      throw new Error(err.detail || 'Failed to update bill');
     }
     return await res.json();
   },
 
-  deactivateEnergyAsset: async (assetId: string, reason: string, actor = 'admin@srtpl.com') => {
-    const formData = new FormData();
-    formData.append('reason', reason);
-    formData.append('actor', actor);
-    const res = await fetch(`${getApiBase()}/energy/assets/${encodeURIComponent(assetId)}/deactivate`, {
-      method: 'POST',
-      body: formData,
+  deleteBill: async (billNumber: string) => {
+    const res = await fetch(`${getApiBase()}/bills/register/${encodeURIComponent(billNumber)}`, {
+      method: 'DELETE',
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Deactivation failed');
+      throw new Error(err.detail || 'Failed to delete bill');
     }
     return await res.json();
   },
 
-  getEnergyReadings: async (module = 'eb', plazaId = 'ALL', status = 'ALL') => {
-    const params = new URLSearchParams({ module, plaza_id: plazaId, status });
-    const res = await fetch(`${getApiBase()}/energy/readings?${params}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  bulkDeleteBills: async (billNumbers: string[], reason = 'Bulk deleted from CRUD Manager') => {
+    const res = await fetch(`${getApiBase()}/bills/register/bulk-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bill_numbers: billNumbers, reason }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Failed bulk delete');
+    }
     return await res.json();
   },
 
-  correctEnergyReading: async (payload: {
-    reading_id: string;
-    module: string;
-    asset_code: string;
-    plaza_id: string;
-    field_name: string;
-    original_value: number;
-    proposed_value: number;
-    reason: string;
-    actor?: string;
+  createReceipt: async (payload: Record<string, any>) => {
+    const res = await fetch(`${getApiBase()}/bills/receipts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Failed to create receipt');
+    }
+    return await res.json();
+  },
+
+  updateReceipt: async (receiptNo: string, payload: Record<string, any>) => {
+    const res = await fetch(`${getApiBase()}/bills/receipts/${encodeURIComponent(receiptNo)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Failed to update receipt');
+    }
+    return await res.json();
+  },
+
+  deleteReceipt: async (receiptNo: string) => {
+    const res = await fetch(`${getApiBase()}/bills/receipts/${encodeURIComponent(receiptNo)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Failed to delete receipt');
+    }
+    return await res.json();
+  },
+
+  getAllocations: async () => {
+    const res = await fetch(`${getApiBase()}/bills/allocations`);
+    if (!res.ok) throw new Error('Failed to load allocations');
+    return await res.json();
+  },
+
+  deleteAllocation: async (allocationId: string) => {
+    const res = await fetch(`${getApiBase()}/bills/allocations/${encodeURIComponent(allocationId)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) throw new Error('Failed to delete allocation');
+    return await res.json();
+  },
+
+  createConsumer: async (payload: Record<string, any>) => {
+    const res = await fetch(`${getApiBase()}/consumers/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Failed to create consumer account');
+    }
+    return await res.json();
+  },
+
+  updateConsumer: async (consumerAccountNo: string, payload: Record<string, any>) => {
+    const res = await fetch(`${getApiBase()}/consumers/${encodeURIComponent(consumerAccountNo)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Failed to update consumer account');
+    }
+    return await res.json();
+  },
+
+  deleteConsumer: async (consumerAccountNo: string) => {
+    const res = await fetch(`${getApiBase()}/consumers/${encodeURIComponent(consumerAccountNo)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Failed to delete consumer account');
+    }
+    return await res.json();
+  },
+
+  getBudgets: async () => {
+    const res = await fetch(`${getApiBase()}/bills/budgets`);
+    if (!res.ok) throw new Error('Failed to load budgets');
+    return await res.json();
+  },
+
+  upsertBudget: async (payload: {
+    financial_year: string;
+    bill_month: string;
+    toll_plaza_id: string;
+    bill_type: string;
+    budget_amount: number;
   }) => {
-    const res = await fetch(`${getApiBase()}/energy/readings/correct`, {
+    const res = await fetch(`${getApiBase()}/bills/budgets`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Correction failed');
+      throw new Error(err.detail || 'Failed to save budget');
     }
     return await res.json();
   },
 
-  addEnergyReading: async (payload: {
-    module: string;
-    asset_code: string;
-    plaza_id: string;
-    reading_datetime: string;
-    cumulative_value: number;
-    interval_value?: number;
-    power_factor?: number;
-    notes?: string;
-    actor?: string;
-  }) => {
-    const res = await fetch(`${getApiBase()}/energy/readings/entry`, {
+  deleteBudget: async (budgetId: string) => {
+    const res = await fetch(`${getApiBase()}/bills/budgets/${encodeURIComponent(budgetId)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) throw new Error('Failed to delete budget');
+    return await res.json();
+  },
+
+  getBillAuditLog: async (limit = 100) => {
+    const res = await fetch(`${getApiBase()}/bills/audit-log?limit=${limit}`);
+    if (!res.ok) throw new Error('Failed to load audit log');
+    return await res.json();
+  },
+
+  getRejectedBucket: async () => {
+    const res = await fetch(`${getApiBase()}/bills/rejected-bucket`);
+    if (!res.ok) throw new Error('Failed to load rejected bucket');
+    return await res.json();
+  },
+
+  rejectReviewCandidate: async (candidateId: string, reason = 'Operator rejected') => {
+    const res = await fetch(`${getApiBase()}/bills/review-queue/${encodeURIComponent(candidateId)}/reject`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ reason }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Reading submission failed');
-    }
+    if (!res.ok) throw new Error('Failed to reject candidate');
     return await res.json();
   },
 
-  previewEnergyImport: async (file: File, module = 'eb') => {
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('module', module);
-    const res = await fetch(`${getApiBase()}/energy/import/preview`, {
+  restoreRejectedCandidate: async (rejectionId: string) => {
+    const res = await fetch(`${getApiBase()}/bills/rejected-bucket/${encodeURIComponent(rejectionId)}/restore`, {
       method: 'POST',
-      body: formData,
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Import preview failed');
-    }
+    if (!res.ok) throw new Error('Failed to restore candidate');
     return await res.json();
   },
 
-  approveEnergyImport: async (payload: {
-    filename: string;
-    module: string;
-    total_rows: number;
-    valid_rows: any[];
-    sha256: string;
-    approval_reason?: string;
-    actor?: string;
-  }) => {
-    const res = await fetch(`${getApiBase()}/energy/import/approve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+  purgeRejectedCandidate: async (rejectionId: string) => {
+    const res = await fetch(`${getApiBase()}/bills/rejected-bucket/${encodeURIComponent(rejectionId)}`, {
+      method: 'DELETE',
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Import approval failed');
-    }
+    if (!res.ok) throw new Error('Failed to delete rejected candidate');
     return await res.json();
-  },
-
-  getEnergyExceptions: async (severity = 'ALL', status = 'ALL', plazaId = 'ALL', module = 'ALL') => {
-    const params = new URLSearchParams({ severity, status, plaza_id: plazaId, module });
-    const res = await fetch(`${getApiBase()}/energy/exceptions?${params}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  },
-
-  reviewEnergyException: async (exceptionId: string, payload: {
-    action: string;
-    reason: string;
-    proposed_correction?: number;
-    actor?: string;
-  }) => {
-    const res = await fetch(`${getApiBase()}/energy/exceptions/${encodeURIComponent(exceptionId)}/review`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Exception review failed');
-    }
-    return await res.json();
-  },
-
-  get downloadEnergyExcelUrl() {
-    return `${getApiBase()}/energy/exports/excel`;
-  },
-  get downloadEnergyPdfUrl() {
-    return `${getApiBase()}/energy/exports/pdf`;
-  },
-  get downloadEnergyBackupUrl() {
-    return `${getApiBase()}/energy/backup/export`;
-  },
-
-  restoreEnergyBackup: async (payload: { confirm: boolean; reason: string; actor?: string; backup_json: string }) => {
-    const res = await fetch(`${getApiBase()}/energy/backup/restore`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Restore failed');
-    }
-    return await res.json();
-  },
-
-  getEnergyAuditLog: async (limit = 100) => {
-    const res = await fetch(`${getApiBase()}/energy/audit-log?limit=${limit}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  },
-
-  // Forensic Analytics & Audit
-  getForensicSummary: async (refresh = false) => {
-    const res = await fetch(`${getApiBase()}/energy/analytics/forensic-summary?refresh=${refresh}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  },
-  getPlazaNeglectScorecard: async () => {
-    const res = await fetch(`${getApiBase()}/energy/analytics/plaza-neglect-scorecard`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  },
-  getTechnicianRanking: async () => {
-    const res = await fetch(`${getApiBase()}/energy/analytics/technician-ranking`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  },
-  getAssetLastReadings: async () => {
-    const res = await fetch(`${getApiBase()}/energy/analytics/asset-last-readings`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  },
-  getModuleAnalytics: async (
-    moduleName: string,
-    plazaId = 'ALL',
-    period = 'daily',
-    dateFrom?: string,
-    dateTo?: string,
-  ) => {
-    const params = new URLSearchParams({ plaza_id: plazaId, period });
-    if (dateFrom) params.set('date_from', dateFrom);
-    if (dateTo) params.set('date_to', dateTo);
-    const res = await fetch(
-      getApiBase() + '/energy/analytics/module/' + encodeURIComponent(moduleName) + '?' + params.toString()
-    );
-    const payload = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(payload.detail || 'Could not load Module 7 analytics.');
-    return payload;
   },
 };

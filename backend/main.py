@@ -19,6 +19,7 @@ load_dotenv(os.path.join(ROOT_DIR, ".env"))
 from backend.routers.dashboard import router as dashboard_router
 import time
 from backend.routers.bills import router as bills_router
+from backend.routers.bill_analytics import router as bill_analytics_router
 from backend.routers.readings import router as readings_router
 from backend.routers.validation import router as validation_router
 from backend.routers.juno import router as juno_router
@@ -84,6 +85,7 @@ app.include_router(readings_router)
 app.include_router(validation_router)
 app.include_router(juno_router)
 app.include_router(bills_router)
+app.include_router(bill_analytics_router)
 app.include_router(consumers_router)
 app.include_router(reports_router)
 app.include_router(energy_command_router)
