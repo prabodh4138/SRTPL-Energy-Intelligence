@@ -9,7 +9,6 @@ import { BillsReceiptsCrudView } from './pages/BillsReceiptsCrudView';
 // Preserved & Protected Modules (Untouched)
 import { DashboardView } from './pages/DashboardView';
 import { ValidationView } from './pages/ValidationView';
-import { JunoImportView } from './pages/JunoImportView';
 import { BillReconciliationView } from './pages/BillReconciliationView';
 import { ReportsView } from './pages/ReportsView';
 
@@ -64,7 +63,6 @@ export function App() {
 
           {/* Protected Modules (Preserved & Accessible) */}
           {activeModule === 'bills' && <BillReconciliationView />}
-          {activeModule === 'juno' && <JunoImportView />}
           {activeModule === 'reports' && <ReportsView />}
           {activeModule === 'dashboard' && <DashboardView />}
           {activeModule === 'validation' && <ValidationView />}

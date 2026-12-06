@@ -3,7 +3,6 @@ import {
   LayoutDashboard,
   BarChart3,
   Edit3,
-  UploadCloud,
   FileCheck2,
   FileSpreadsheet,
   ReceiptText,
@@ -15,7 +14,6 @@ export type ModuleKey =
   | 'bill-analytics'
   | 'bills-crud'
   | 'bills'
-  | 'juno'
   | 'reports'
   | 'dashboard'
   | 'validation';
@@ -34,7 +32,6 @@ export const BILLING_MODULES: { id: ModuleKey; label: string; number: string; ic
 
 export const PROTECTED_MODULES: { id: ModuleKey; label: string; tag: string; icon: React.FC<{ className?: string }> }[] = [
   { id: 'bills', label: 'Bill Reconciliation', tag: 'Protected', icon: FileCheck2 },
-  { id: 'juno', label: 'Juno Import Centre', tag: 'Protected', icon: UploadCloud },
   { id: 'reports', label: 'Reports & Studio', tag: 'Protected', icon: FileSpreadsheet },
   { id: 'dashboard', label: 'Reconciliation Dashboard', tag: 'Preserved', icon: LayoutDashboard },
 ];
