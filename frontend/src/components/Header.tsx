@@ -8,11 +8,16 @@ interface HeaderProps {
 }
 
 export const Header: React.FC<HeaderProps> = ({ currentModule, onToggleMobileMenu }) => {
-  const [health, setHealth] = useState<{ status: string; database?: string }>(() => {
+  const [health, setHealth] = useState<{ status: string; database?: string; database_message?: string }>(() => {
     if (typeof window !== 'undefined') {
       try {
         const saved = localStorage.getItem('SRTPL_LAST_HEALTH');
-        if (saved) return JSON.parse(saved);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed?.database === 'CONNECTED' || parsed?.database === 'Active') {
+            return parsed;
+          }
+        }
       } catch {
         // ignore
       }
@@ -23,13 +28,17 @@ export const Header: React.FC<HeaderProps> = ({ currentModule, onToggleMobileMen
   const [showConfig, setShowConfig] = useState(false);
   const [customUrl, setCustomUrl] = useState('');
 
-  const checkStatus = async () => {
+  const checkStatus = async (forceRefresh = false) => {
     setLoading(true);
     try {
-      const data = await api.checkHealth(4000);
+      const data = await api.checkHealth(forceRefresh ? 8000 : 4000, forceRefresh);
       setHealth(data);
-      if (data.status === 'ONLINE' && typeof window !== 'undefined') {
-        localStorage.setItem('SRTPL_LAST_HEALTH', JSON.stringify(data));
+      if (typeof window !== 'undefined') {
+        if (data.status === 'ONLINE' && (data.database === 'CONNECTED' || data.database === 'Active')) {
+          localStorage.setItem('SRTPL_LAST_HEALTH', JSON.stringify(data));
+        } else {
+          localStorage.removeItem('SRTPL_LAST_HEALTH');
+        }
       }
     } catch {
       setHealth({ status: 'OFFLINE', database: 'Unreachable' });
@@ -39,8 +48,8 @@ export const Header: React.FC<HeaderProps> = ({ currentModule, onToggleMobileMen
   };
 
   useEffect(() => {
-    checkStatus();
-    const interval = setInterval(checkStatus, 20000);
+    checkStatus(false);
+    const interval = setInterval(() => checkStatus(false), 20000);
     return () => clearInterval(interval);
   }, []);
 
@@ -52,7 +61,7 @@ export const Header: React.FC<HeaderProps> = ({ currentModule, onToggleMobileMen
   const handleSaveConfig = () => {
     api.setApiBase(customUrl.trim());
     setShowConfig(false);
-    checkStatus();
+    checkStatus(true);
   };
 
   return (
@@ -117,16 +126,38 @@ export const Header: React.FC<HeaderProps> = ({ currentModule, onToggleMobileMen
         </button>
 
         {/* Supabase status (hidden on extra small screens, visible on md) */}
-        <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-800 border border-slate-700 text-xs text-slate-300">
-          <Database className="w-3.5 h-3.5 text-sky-400" />
+        <div
+          className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-800 border border-slate-700 text-xs text-slate-300"
+          title={health.database_message || 'Supabase PostgreSQL connection status'}
+        >
+          <Database
+            className={`w-3.5 h-3.5 ${
+              health.database === 'CONNECTED' || health.database === 'Active'
+                ? 'text-sky-400'
+                : health.database === 'AUTH_ERROR' || health.database === 'PERMISSION_ERROR'
+                ? 'text-rose-400'
+                : 'text-amber-400'
+            }`}
+          />
           <span>
-            Supabase: <strong className="text-sky-300">{health.database || 'Active'}</strong>
+            Supabase:{' '}
+            <strong
+              className={
+                health.database === 'CONNECTED' || health.database === 'Active'
+                  ? 'text-sky-300'
+                  : health.database === 'AUTH_ERROR' || health.database === 'PERMISSION_ERROR'
+                  ? 'text-rose-400'
+                  : 'text-amber-300'
+              }
+            >
+              {health.database || 'Active'}
+            </strong>
           </span>
         </div>
 
         {/* Refresh Connection Button */}
         <button
-          onClick={checkStatus}
+          onClick={() => checkStatus(true)}
           disabled={loading}
           className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-200 transition"
           title="Refresh connection status"

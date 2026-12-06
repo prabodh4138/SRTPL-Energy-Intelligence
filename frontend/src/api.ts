@@ -33,12 +33,13 @@ export const api = {
   },
 
   // Health check with fast 4s timeout & non-blocking AbortController
-  checkHealth: async (timeoutMs = 4000) => {
+  checkHealth: async (timeoutMs = 4000, forceRefresh = false) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const res = await fetch(`${getApiBase()}/health`, {
+      const qs = forceRefresh ? '?refresh=true' : '';
+      const res = await fetch(`${getApiBase()}/health${qs}`, {
         signal: controller.signal,
         headers: { 'Accept': 'application/json' },
       });

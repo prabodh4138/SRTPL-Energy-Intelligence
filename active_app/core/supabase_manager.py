@@ -19,6 +19,8 @@ from typing import Any, Callable
 from dotenv import load_dotenv
 import pandas as pd
 
+from .config import resolve_supabase_credentials
+
 ROOT = Path(__file__).resolve().parents[2]
 # Load .env from root directory if present
 load_dotenv(ROOT / ".env")
@@ -51,48 +53,7 @@ def get_network_info(port: int = 8501) -> dict[str, str]:
 
 def get_supabase_client():
     """Retrieve an authenticated Supabase client if configured, else None."""
-    import base64
-    import json
-    from dotenv import load_dotenv
-    load_dotenv()
-
-    url = os.getenv("SUPABASE_URL", "").strip()
-    key = (
-        os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-        or os.getenv("SUPABASE_KEY", "").strip()
-        or os.getenv("SUPABASE_ANON_KEY", "").strip()
-    )
-    if not url or not key:
-        try:
-            import streamlit as st
-            if hasattr(st, "secrets"):
-                if "SUPABASE_URL" in st.secrets:
-                    url = str(st.secrets["SUPABASE_URL"]).strip()
-                if "SUPABASE_SERVICE_ROLE_KEY" in st.secrets:
-                    key = str(st.secrets["SUPABASE_SERVICE_ROLE_KEY"]).strip()
-                elif "SUPABASE_KEY" in st.secrets:
-                    key = str(st.secrets["SUPABASE_KEY"]).strip()
-                elif "SUPABASE_ANON_KEY" in st.secrets:
-                    key = str(st.secrets["SUPABASE_ANON_KEY"]).strip()
-        except Exception:
-            pass
-
-    # Auto-resolve Supabase URL from JWT key if URL is omitted
-    if not url and key:
-        parts = key.split(".")
-        if len(parts) == 3:
-            try:
-                padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
-                payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-                ref = payload.get("ref")
-                if ref:
-                    url = f"https://{ref}.supabase.co"
-            except Exception:
-                pass
-
-    if not url and key:
-        url = "https://jorbbbimkjbpatgkayda.supabase.co"
-
+    url, key = resolve_supabase_credentials(ROOT)
     if not url or not key:
         return None
     try:
@@ -104,30 +65,41 @@ def get_supabase_client():
             return create_client(url, key)
         except Exception:
             return None
-    except Exception:
-        return None
+
+
+def _classify_supabase_error(exc: Exception) -> tuple[str, str]:
+    """Classify a Supabase/PostgREST exception into an actionable status and message."""
+    msg = str(exc)
+    low = msg.lower()
+
+    if any(tok in low for tok in ("401", "invalid api key", "invalid jwt", "pgrst301", "pgrst302", "unauthorized", "bad signature", "jwt expired")):
+        return "AUTH_ERROR", f"Supabase authentication failed (verify SUPABASE_KEY / JWT): {msg}"
+
+    if any(tok in low for tok in ("403", "42501", "permission denied", "row-level security", "rls")):
+        return "PERMISSION_ERROR", f"Supabase permission/RLS check denied access: {msg}"
+
+    if any(tok in low for tok in (
+        "getaddrinfo", "nameresolutionerror", "name or service not known",
+        "nxdomain", "temporary failure in name resolution",
+        "connecterror", "connection refused", "connection reset",
+        "timed out", "timeout", "502", "503", "504", "540",
+        "paused", "inactive", "network is unreachable", "ssl",
+    )):
+        return (
+            "UNREACHABLE",
+            f"Supabase project appears paused or unreachable (DNS/network error). Check Supabase dashboard if paused. Details: {msg}",
+        )
+
+    if any(tok in low for tok in ("pgrst106", "pgrst205", "42p01", "schema cache", "does not exist")):
+        return "SCHEMA_ERROR", f"Supabase API reached, but required schema/table is missing or unexposed: {msg}"
+
+    return "CONNECTION_ERROR", f"Supabase connection error: {msg}"
 
 
 def test_database_connection() -> dict[str, Any]:
-    """Test connection to Supabase / PostgreSQL."""
-    url = os.getenv("SUPABASE_URL", "").strip()
-    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip() or os.getenv("SUPABASE_KEY", "").strip()
+    """Test connection to Supabase / PostgreSQL with accurate diagnostics."""
+    url, key = resolve_supabase_credentials(ROOT)
     db_url = os.getenv("DATABASE_URL", "").strip()
-
-    if not url or not key:
-        try:
-            import streamlit as st
-            if hasattr(st, "secrets"):
-                if "SUPABASE_URL" in st.secrets:
-                    url = str(st.secrets["SUPABASE_URL"]).strip()
-                if "SUPABASE_SERVICE_ROLE_KEY" in st.secrets:
-                    key = str(st.secrets["SUPABASE_SERVICE_ROLE_KEY"]).strip()
-                elif "SUPABASE_KEY" in st.secrets:
-                    key = str(st.secrets["SUPABASE_KEY"]).strip()
-                elif "SUPABASE_ANON_KEY" in st.secrets:
-                    key = str(st.secrets["SUPABASE_ANON_KEY"]).strip()
-        except Exception:
-            pass
 
     if not url and not db_url:
         return {
@@ -139,32 +111,34 @@ def test_database_connection() -> dict[str, Any]:
 
     client = get_supabase_client()
     if client:
-        try:
-            # Query plaza table or public view
-            res = client.table("plaza").select("plaza_id").limit(1).execute()
-            return {
-                "status": "CONNECTED",
-                "connected": True,
-                "message": f"Successfully connected to Supabase ({url})",
-                "url": url,
-            }
-        except Exception as exc:
-            # Try schema energy_master
+        probes = [
+            ("schema 'energy_master'", lambda c: c.schema("energy_master").table("plaza").select("plaza_id").limit(1).execute()),
+            ("public 'plaza'", lambda c: c.table("plaza").select("plaza_id").limit(1).execute()),
+            ("public Analytics view", lambda c: c.table("vw_m7_asset_latest_reading").select("asset_code").limit(1).execute()),
+        ]
+        last_status = "CONNECTION_ERROR"
+        last_message = "Unknown Supabase connection failure."
+        for label, probe_fn in probes:
             try:
-                res = client.schema("energy_master").table("plaza").select("plaza_id").limit(1).execute()
+                probe_fn(client)
                 return {
                     "status": "CONNECTED",
                     "connected": True,
-                    "message": f"Connected to Supabase schema 'energy_master' ({url})",
+                    "message": f"Connected to Supabase {label} ({url})",
                     "url": url,
                 }
-            except Exception as e2:
-                return {
-                    "status": "AUTH_ERROR",
-                    "connected": False,
-                    "message": f"Supabase connection error: {exc}",
-                    "url": url,
-                }
+            except Exception as exc:
+                last_status, last_message = _classify_supabase_error(exc)
+                # Stop probing if failure is auth, permission, or network/paused project rather than missing table/schema
+                if last_status in {"AUTH_ERROR", "PERMISSION_ERROR", "UNREACHABLE"}:
+                    break
+
+        return {
+            "status": last_status,
+            "connected": False,
+            "message": last_message,
+            "url": url,
+        }
 
     return {
         "status": "CONFIG_ERROR",

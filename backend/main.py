@@ -39,7 +39,8 @@ _db_cache = {
 def get_cached_db_status(force_refresh: bool = False) -> dict:
     global _db_cache
     now = time.time()
-    if not force_refresh and (now - _db_cache["timestamp"] < 60.0):
+    ttl = 60.0 if _db_cache.get("database") == "CONNECTED" else 10.0
+    if not force_refresh and (now - _db_cache["timestamp"] < ttl):
         return _db_cache
 
     try:
@@ -49,6 +50,7 @@ def get_cached_db_status(force_refresh: bool = False) -> dict:
             "status": "ONLINE",
             "database": "CONNECTED" if is_conn else db_res.get("status", "LOCAL_OFFLINE"),
             "database_message": db_res.get("message", "Database operational"),
+            "connected": is_conn,
             "timestamp": now,
         }
     except Exception as exc:
@@ -56,6 +58,7 @@ def get_cached_db_status(force_refresh: bool = False) -> dict:
             "status": "ONLINE",
             "database": "LOCAL_OFFLINE",
             "database_message": f"Resilient offline cache: {exc}",
+            "connected": False,
             "timestamp": now,
         }
     return _db_cache
@@ -98,6 +101,7 @@ def health_check(refresh: bool = False):
         "version": "2.0.0",
         "database": db_info.get("database", "Active"),
         "database_message": db_info.get("database_message", "Operational in resilient cache"),
+        "connected": bool(db_info.get("connected", db_info.get("database") == "CONNECTED")),
         "cached": not refresh,
     }
 
