@@ -80,6 +80,15 @@ def month_sort_key(raw_month: Any) -> tuple[int, int, str]:
     return (9998, 99, s)
 
 
+def _canonical_month_label(raw_month: Any) -> str:
+    """Normalize supported month formats to 'MM/YYYY' so bills and receipts merge cleanly."""
+    key = _month_filter_key(raw_month)
+    if key:
+        yr, mo = key
+        return f"{mo:02d}/{yr}"
+    return str(raw_month or "").strip()
+
+
 def _num_series(df: pd.DataFrame, col: str) -> pd.Series:
     if df.empty or col not in df.columns:
         return pd.Series([0.0] * len(df), index=df.index, dtype=float)
@@ -343,12 +352,17 @@ def compute_comprehensive_bill_analytics(
                     for i, m in enumerate(matched_rows)
                 ]
 
-    # Available filter options before filtering
+    # Available filter options before filtering (canonicalized MM/YYYY across bills & receipts)
+    raw_month_vals: list[Any] = []
+    if not bills_all.empty and "bill_month" in bills_all.columns:
+        raw_month_vals.extend(bills_all["bill_month"].dropna().tolist())
+    if not receipts_df.empty and "bill_month" in receipts_df.columns:
+        raw_month_vals.extend(receipts_df["bill_month"].dropna().tolist())
     available_months = sorted(
         {
-            str(m).strip()
-            for m in (bills_all.get("bill_month", pd.Series(dtype=str)).dropna().tolist())
-            if str(m).strip() and str(m).strip() not in ("—", "None", "nan")
+            _canonical_month_label(m)
+            for m in raw_month_vals
+            if str(m).strip() and str(m).strip() not in ("—", "-", "None", "nan")
         },
         key=month_sort_key,
     )
@@ -469,12 +483,13 @@ def compute_comprehensive_bill_analytics(
     )
     master_accounts_count = len(filtered_consumers)
 
-    # 2. Chronological Monthly Trend
+    # 2. Chronological Monthly Trend (normalized to MM/YYYY so 2026/08, Sep 2026 & receipts merge into one bar)
     monthly_map: dict[str, dict[str, Any]] = {}
     if not active_bills.empty and "bill_month" in active_bills.columns:
-        for bm, grp in active_bills.groupby("bill_month", sort=False):
-            m_str = str(bm or "").strip()
-            if not m_str or m_str in ("—", "None", "nan"):
+        bills_with_canon = active_bills.copy()
+        bills_with_canon["_canon_month"] = bills_with_canon["bill_month"].apply(_canonical_month_label)
+        for m_str, grp in bills_with_canon.groupby("_canon_month", sort=False):
+            if not m_str or m_str in ("—", "-", "None", "nan"):
                 continue
             m_pay = float(_num_series(grp, "total_amount_payable").sum())
             m_paid = float(_num_series(grp, "amount_paid").sum())
@@ -499,9 +514,10 @@ def compute_comprehensive_bill_analytics(
             }
 
     if not filtered_receipts.empty and "bill_month" in filtered_receipts.columns:
-        for rm, rgrp in filtered_receipts.groupby("bill_month", sort=False):
-            rm_str = str(rm or "").strip()
-            if not rm_str or rm_str in ("—", "None", "nan"):
+        rcp_with_canon = filtered_receipts.copy()
+        rcp_with_canon["_canon_month"] = rcp_with_canon["bill_month"].apply(_canonical_month_label)
+        for rm_str, rgrp in rcp_with_canon.groupby("_canon_month", sort=False):
+            if not rm_str or rm_str in ("—", "-", "None", "nan"):
                 continue
             r_amt = float(_num_series(rgrp, "amount_paid").sum())
             if rm_str not in monthly_map:

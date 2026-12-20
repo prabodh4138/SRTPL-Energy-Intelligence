@@ -104,6 +104,29 @@ def _is_cacheable_client(client: Any) -> bool:
     return "Mock" not in type(client).__name__
 
 
+def _fetch_all_rows(build_query_fn: Any, client: Any, page_size: int = 1000) -> list[dict[str, Any]] | None:
+    """
+    Fetch all rows from Supabase across PostgREST 1,000-row pages using `.range(...)`.
+    For non-real/mocked clients, delegates to a single `.execute()` so test mocks behave identically.
+    """
+    if not _is_cacheable_client(client):
+        res = build_query_fn().execute()
+        return res.data if res is not None else None
+
+    rows: list[dict[str, Any]] = []
+    start = 0
+    while True:
+        res = build_query_fn().range(start, start + page_size - 1).execute()
+        if res is None or res.data is None:
+            return rows if rows else None
+        chunk = res.data
+        rows.extend(chunk)
+        if len(chunk) < page_size:
+            break
+        start += page_size
+    return rows
+
+
 def invalidate_db_caches(*domains: str) -> None:
     """Immediately invalidate cached DataFrames after any write or explicit refresh."""
     with _CACHE_LOCK:
@@ -1990,9 +2013,12 @@ def get_all_consumer_accounts() -> pd.DataFrame:
         def _load_consumers() -> pd.DataFrame:
             if not _is_relation_missing("energy_master.consumer_account", client):
                 try:
-                    res = client.schema("energy_master").table("consumer_account").select("*").order("consumer_account_no").execute()
-                    if res.data:
-                        return pd.DataFrame(res.data)
+                    rows = _fetch_all_rows(
+                        lambda: client.schema("energy_master").table("consumer_account").select("*").order("consumer_account_no"),
+                        client,
+                    )
+                    if rows:
+                        return pd.DataFrame(rows)
                 except Exception as exc:
                     _note_relation_error("energy_master.consumer_account", exc, client)
             for tbl in ("consumer_account", "energy_consumer_master"):
@@ -2000,9 +2026,12 @@ def get_all_consumer_accounts() -> pd.DataFrame:
                 if _is_relation_missing(rel, client):
                     continue
                 try:
-                    res = client.table(tbl).select("*").order("consumer_account_no").execute()
-                    if res.data:
-                        return pd.DataFrame(res.data)
+                    rows = _fetch_all_rows(
+                        lambda t=tbl: client.table(t).select("*").order("consumer_account_no"),
+                        client,
+                    )
+                    if rows:
+                        return pd.DataFrame(rows)
                 except Exception as exc:
                     _note_relation_error(rel, exc, client)
             return pd.DataFrame([dict(c) for c in DEFAULT_CONSUMER_ACCOUNTS])
@@ -3190,11 +3219,16 @@ def get_existing_bill_numbers() -> set[str]:
 
         try:
 
-            res = client.table("energy_bills").select("bill_number").execute()
+            rows = _fetch_all_rows(
+                lambda: client.table("energy_bills").select("bill_number").order("bill_number")
+                if _is_cacheable_client(client)
+                else client.table("energy_bills").select("bill_number"),
+                client,
+            )
 
-            if res and res.data:
+            if rows:
 
-                for row in res.data:
+                for row in rows:
 
                     bn = row.get("bill_number")
 
@@ -4142,10 +4176,13 @@ def get_all_energy_bills() -> pd.DataFrame:
     if _is_cacheable_client(client):
         def _load_energy_bills() -> pd.DataFrame:
             try:
-                res = client.table("energy_bills").select("*").order("created_at", desc=True).execute()
-                if res.data:
-                    return pd.DataFrame(res.data)
-                if res.data is not None:
+                rows = _fetch_all_rows(
+                    lambda: client.table("energy_bills").select("*").order("created_at", desc=True).order("bill_number"),
+                    client,
+                )
+                if rows:
+                    return pd.DataFrame(rows)
+                if rows is not None:
                     if _IN_MEMORY_UPLOADED_BILLS:
                         return pd.DataFrame(list(_IN_MEMORY_UPLOADED_BILLS.values()))
                     return pd.DataFrame()
@@ -4608,11 +4645,16 @@ def get_existing_provisional_bill_numbers() -> dict[str, str]:
 
         try:
 
-            res = client.table("energy_bills_provisional").select("bill_number, bill_basis").execute()
+            rows = _fetch_all_rows(
+                lambda: client.table("energy_bills_provisional").select("bill_number, bill_basis").order("bill_number")
+                if _is_cacheable_client(client)
+                else client.table("energy_bills_provisional").select("bill_number, bill_basis"),
+                client,
+            )
 
-            if res and res.data:
+            if rows:
 
-                for row in res.data:
+                for row in rows:
 
                     bn = row.get("bill_number")
 
@@ -4653,10 +4695,13 @@ def get_all_provisional_energy_bills() -> pd.DataFrame:
     if _is_cacheable_client(client):
         def _load_prov_bills() -> pd.DataFrame:
             try:
-                res = client.table("energy_bills_provisional").select("*").order("created_at", desc=True).execute()
-                if res.data:
-                    return pd.DataFrame(res.data)
-                if res.data is not None:
+                rows = _fetch_all_rows(
+                    lambda: client.table("energy_bills_provisional").select("*").order("created_at", desc=True).order("bill_number"),
+                    client,
+                )
+                if rows:
+                    return pd.DataFrame(rows)
+                if rows is not None:
                     return pd.DataFrame()
             except Exception:
                 pass
@@ -4849,10 +4894,13 @@ def get_all_payment_receipts() -> pd.DataFrame:
     if _is_cacheable_client(client):
         def _load_receipts() -> pd.DataFrame:
             try:
-                res = client.table("payment_receipts").select("*").order("created_at", desc=True).execute()
-                if res.data:
-                    return pd.DataFrame(res.data)
-                if res.data is not None:
+                rows = _fetch_all_rows(
+                    lambda: client.table("payment_receipts").select("*").order("created_at", desc=True).order("receipt_no"),
+                    client,
+                )
+                if rows:
+                    return pd.DataFrame(rows)
+                if rows is not None:
                     if _IN_MEMORY_PAYMENT_RECEIPTS:
                         return pd.DataFrame(list(_IN_MEMORY_PAYMENT_RECEIPTS.values()))
                     return pd.DataFrame()
@@ -4940,11 +4988,16 @@ def get_existing_receipt_numbers() -> set[str]:
 
         try:
 
-            res = client.table("payment_receipts").select("receipt_no").execute()
+            rows = _fetch_all_rows(
+                lambda: client.table("payment_receipts").select("receipt_no").order("receipt_no")
+                if _is_cacheable_client(client)
+                else client.table("payment_receipts").select("receipt_no"),
+                client,
+            )
 
-            if res and res.data:
+            if rows:
 
-                for r in res.data:
+                for r in rows:
 
                     v = str(r.get("receipt_no") or "").strip()
 
@@ -5159,9 +5212,20 @@ def save_payment_receipt(receipt_record: dict[str, Any], prevent_duplicates: boo
 
             try:
 
-                match_res = client.table("energy_bills").select("bill_number, consumer_account_no, bill_month, total_amount_payable, amount_paid").execute()
+                match_accounts = [ac for ac in dict.fromkeys([r_cno, r_ano]) if ac]
+                if match_accounts and _is_cacheable_client(client):
+                    matched_bills = _fetch_all_rows(
+                        lambda: client.table("energy_bills")
+                        .select("bill_number, consumer_account_no, bill_month, total_amount_payable, amount_paid")
+                        .in_("consumer_account_no", match_accounts)
+                        .order("bill_number"),
+                        client,
+                    ) or []
+                else:
+                    match_res = client.table("energy_bills").select("bill_number, consumer_account_no, bill_month, total_amount_payable, amount_paid").execute()
+                    matched_bills = match_res.data or []
 
-                for b_row in (match_res.data or []):
+                for b_row in matched_bills:
 
                     b_ac = str(b_row.get("consumer_account_no") or "").strip()
 
@@ -6637,9 +6701,14 @@ def get_official_bill_register() -> pd.DataFrame:
     def _load_official() -> pd.DataFrame:
         if client and not _is_relation_missing("vw_official_bill_register", client):
             try:
-                res = client.table("vw_official_bill_register").select("*").execute()
-                if res.data:
-                    return _ensure_official_register_columns(_enrich_official_register_dates(pd.DataFrame(res.data)))
+                rows = _fetch_all_rows(
+                    lambda: client.table("vw_official_bill_register").select("*").order("bill_number")
+                    if _is_cacheable_client(client)
+                    else client.table("vw_official_bill_register").select("*"),
+                    client,
+                )
+                if rows:
+                    return _ensure_official_register_columns(_enrich_official_register_dates(pd.DataFrame(rows)))
             except Exception as exc:
                 _note_relation_error("vw_official_bill_register", exc, client)
 
@@ -6670,10 +6739,15 @@ def get_bill_review_queue() -> pd.DataFrame:
         if client:
             if not _is_relation_missing("bill_review_queue", client):
                 try:
-                    res = client.table("bill_review_queue").select("*").execute()
-                    if res.data:
-                        return pd.DataFrame(res.data)
-                    if res.data is not None and not _IN_MEMORY_REVIEW_QUEUE:
+                    rows = _fetch_all_rows(
+                        lambda: client.table("bill_review_queue").select("*").order("candidate_id")
+                        if _is_cacheable_client(client)
+                        else client.table("bill_review_queue").select("*"),
+                        client,
+                    )
+                    if rows:
+                        return pd.DataFrame(rows)
+                    if rows is not None and not _IN_MEMORY_REVIEW_QUEUE:
                         return pd.DataFrame(columns=[
                             "candidate_id", "bill_number", "consumer_account_no", "toll_plaza_id",
                             "bill_type", "bill_month", "bill_basis", "amount", "units",
@@ -6683,9 +6757,14 @@ def get_bill_review_queue() -> pd.DataFrame:
                     _note_relation_error("bill_review_queue", exc, client)
             if not _is_relation_missing("vw_bill_review_queue", client):
                 try:
-                    res = client.table("vw_bill_review_queue").select("*").execute()
-                    if res.data:
-                        return pd.DataFrame(res.data)
+                    rows = _fetch_all_rows(
+                        lambda: client.table("vw_bill_review_queue").select("*").order("candidate_id")
+                        if _is_cacheable_client(client)
+                        else client.table("vw_bill_review_queue").select("*"),
+                        client,
+                    )
+                    if rows:
+                        return pd.DataFrame(rows)
                 except Exception as exc:
                     _note_relation_error("vw_bill_review_queue", exc, client)
 
@@ -6980,10 +7059,15 @@ def get_rejected_bills_bucket() -> pd.DataFrame:
     def _load_rejected() -> pd.DataFrame:
         if client and not _is_relation_missing("bill_rejected_bucket", client):
             try:
-                res = client.table("bill_rejected_bucket").select("*").order("created_at", desc=True).execute()
-                if res.data:
-                    return pd.DataFrame(res.data)
-                if res.data is not None and not _IN_MEMORY_REJECTED_BILLS:
+                rows = _fetch_all_rows(
+                    lambda: client.table("bill_rejected_bucket").select("*").order("created_at", desc=True).order("rejection_id")
+                    if _is_cacheable_client(client)
+                    else client.table("bill_rejected_bucket").select("*").order("created_at", desc=True),
+                    client,
+                )
+                if rows:
+                    return pd.DataFrame(rows)
+                if rows is not None and not _IN_MEMORY_REJECTED_BILLS:
                     return pd.DataFrame(columns=[
                         "rejection_id", "candidate_id", "bill_number", "consumer_account_no",
                         "bill_month", "amount", "source_filename", "rejection_reason",
@@ -7445,9 +7529,14 @@ def get_receipt_reconciliation(receipts_df: pd.DataFrame | None = None) -> pd.Da
     def _load_receipt_recon() -> pd.DataFrame:
         if client and not _is_relation_missing("vw_receipt_reconciliation", client):
             try:
-                res = client.table("vw_receipt_reconciliation").select("*").execute()
-                if res.data:
-                    return pd.DataFrame(res.data)
+                rows = _fetch_all_rows(
+                    lambda: client.table("vw_receipt_reconciliation").select("*").order("receipt_no")
+                    if _is_cacheable_client(client)
+                    else client.table("vw_receipt_reconciliation").select("*"),
+                    client,
+                )
+                if rows:
+                    return pd.DataFrame(rows)
             except Exception as exc:
                 _note_relation_error("vw_receipt_reconciliation", exc, client)
         return _compute_receipt_reconciliation(get_all_payment_receipts())
@@ -7507,9 +7596,12 @@ def get_budget_vs_actual() -> pd.DataFrame:
     def _load_budget() -> pd.DataFrame:
         if client and not _is_relation_missing("vw_budget_vs_actual", client):
             try:
-                res = client.table("vw_budget_vs_actual").select("*").execute()
-                if res.data:
-                    return pd.DataFrame(res.data)
+                rows = _fetch_all_rows(
+                    lambda: client.table("vw_budget_vs_actual").select("*"),
+                    client,
+                )
+                if rows:
+                    return pd.DataFrame(rows)
             except Exception as exc:
                 _note_relation_error("vw_budget_vs_actual", exc, client)
 
@@ -7695,9 +7787,12 @@ def get_rebate_performance() -> pd.DataFrame:
     def _load_rebate() -> pd.DataFrame:
         if client and not _is_relation_missing("vw_rebate_performance", client):
             try:
-                res = client.table("vw_rebate_performance").select("*").execute()
-                if res.data:
-                    return pd.DataFrame(res.data)
+                rows = _fetch_all_rows(
+                    lambda: client.table("vw_rebate_performance").select("*"),
+                    client,
+                )
+                if rows:
+                    return pd.DataFrame(rows)
             except Exception as exc:
                 _note_relation_error("vw_rebate_performance", exc, client)
 
@@ -8220,7 +8315,23 @@ def _compute_month_wise_bill_clearance_summary(
     if merged_df.empty:
         return pd.DataFrame()
 
-    months = sorted([m for m in merged_df["bill_month"].dropna().unique() if m and m not in ["—", "?"]], reverse=True)
+    import re as _re
+
+    def _clearance_month_sort_key(raw_m: Any) -> tuple[int, int, str]:
+        s = str(raw_m or "").strip()
+        m_slash = _re.match(r"^(\d{1,2})[-/](\d{4})$", s)
+        if m_slash:
+            return (int(m_slash.group(2)), int(m_slash.group(1)), s)
+        m_iso = _re.match(r"^(\d{4})[-/](\d{1,2})$", s)
+        if m_iso:
+            return (int(m_iso.group(1)), int(m_iso.group(2)), s)
+        return (0, 0, s)
+
+    months = sorted(
+        [m for m in merged_df["bill_month"].dropna().unique() if m and m not in ["—", "?"]],
+        key=_clearance_month_sort_key,
+        reverse=True,
+    )
     
     summary_rows = []
     for m in months:

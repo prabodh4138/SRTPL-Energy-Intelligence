@@ -32,6 +32,7 @@ from backend.services.bill_analytics_service import _clean_records, _filter_df
 from core.db_sync import (
     _IN_MEMORY_PAYMENT_RECEIPTS,
     _IN_MEMORY_UPLOADED_BILLS,
+    _fetch_all_rows,
     get_all_energy_bills,
     get_official_bill_register,
     get_bill_review_queue,
@@ -315,13 +316,13 @@ def _process_candidate(
 
         if b_no in existing_bills or b_no in seen_bills_in_batch:
             stats["duplicates_rejected"] += 1
-            log_audit_event("DUPLICATE_REJECTED", f"Bill {b_no} rejected as duplicate", "BILL", b_no, "REJECTED")
+            log_audit_event("DUPLICATE_REJECTED", f"Bill {b_no} ({b_mo}, A/C {ac_no}) rejected as duplicate", "BILL", b_no, "REJECTED")
             return {
                 "file": fname,
                 "kind": "Bill",
                 "consumer": ac_no,
                 "month": b_mo,
-                "detail": f"DUPLICATE REJECTED · Bill #{b_no} already registered in database",
+                "detail": f"DUPLICATE REJECTED · Bill #{b_no} ({b_mo}, A/C {ac_no}) already registered in database",
                 "amount": amt,
                 "result": "DUPLICATE_REJECTED",
                 "payload": bill_dict,
@@ -1113,8 +1114,10 @@ def list_receipt_allocations():
     if not client:
         return {"count": 0, "allocations": []}
     try:
-        res = client.table("receipt_allocations").select("*").order("created_at", desc=True).execute()
-        rows = res.data or []
+        rows = _fetch_all_rows(
+            lambda: client.table("receipt_allocations").select("*").order("created_at", desc=True),
+            client,
+        ) or []
         return {"count": len(rows), "allocations": rows}
     except Exception as exc:
         logger.exception("Failed to list receipt allocations")

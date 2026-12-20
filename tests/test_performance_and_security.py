@@ -112,3 +112,111 @@ def test_supabase_client_pooling_reuses_instance(monkeypatch, tmp_path):
         assert create_calls == 1
 
     supabase_manager.invalidate_supabase_client_pool()
+
+
+def test_fetch_all_rows_paginates_over_1000_and_falls_back_on_mocks():
+    from active_app.core.db_sync import _fetch_all_rows
+
+    all_rows = [{"id": i} for i in range(1185)]
+    range_calls: list[tuple[int, int]] = []
+
+    class _Query:
+        def __init__(self):
+            self._start = 0
+            self._end = 999
+
+        def range(self, start: int, end: int):
+            range_calls.append((start, end))
+            self._start = start
+            self._end = end
+            return self
+
+        def execute(self):
+            return type("_Res", (), {"data": all_rows[self._start : self._end + 1]})()
+
+    class _RealLikeClient:
+        pass
+
+    rows = _fetch_all_rows(lambda: _Query(), _RealLikeClient(), page_size=1000)
+    assert rows is not None
+    assert len(rows) == 1185
+    assert rows[0]["id"] == 0
+    assert rows[-1]["id"] == 1184
+    assert range_calls == [(0, 999), (1000, 1999)]
+
+    mock_client = MagicMock()
+    mock_query = MagicMock()
+    mock_query.execute.return_value = MagicMock(data=[{"id": 42}])
+    mock_rows = _fetch_all_rows(lambda: mock_query, mock_client, page_size=1000)
+    assert mock_rows == [{"id": 42}]
+    mock_query.range.assert_not_called()
+
+
+def test_clearance_summary_sorts_months_chronologically_desc_and_keeps_07_08_2026():
+    import pandas as pd
+    from active_app.core.db_sync import _compute_month_wise_bill_clearance_summary
+
+    consumers_df = pd.DataFrame([
+        {"consumer_account_no": "A1"},
+        {"consumer_account_no": "A2"},
+    ])
+    merged_df = pd.DataFrame([
+        {"bill_month": "12/2025", "bill_number": "B-1225", "payment_status": "PAID", "total_amount_payable": 100.0, "amount_paid": 100.0, "outstanding_balance": 0.0},
+        {"bill_month": "07/2026", "bill_number": "B-0726-1", "payment_status": "PAID", "total_amount_payable": 200.0, "amount_paid": 200.0, "outstanding_balance": 0.0},
+        {"bill_month": "07/2026", "bill_number": "B-0726-2", "payment_status": "UNPAID", "total_amount_payable": 300.0, "amount_paid": 0.0, "outstanding_balance": 300.0},
+        {"bill_month": "08/2026", "bill_number": "B-0826-1", "payment_status": "PAID", "total_amount_payable": 400.0, "amount_paid": 400.0, "outstanding_balance": 0.0},
+        {"bill_month": "11/2026", "bill_number": "B-1126-1", "payment_status": "UNPAID", "total_amount_payable": 500.0, "amount_paid": 0.0, "outstanding_balance": 500.0},
+        {"bill_month": "09/2026", "bill_number": "B-0926-1", "payment_status": "PAID", "total_amount_payable": 600.0, "amount_paid": 600.0, "outstanding_balance": 0.0},
+    ])
+
+    summary_df = _compute_month_wise_bill_clearance_summary(merged_df=merged_df, consumers_df=consumers_df)
+    assert list(summary_df["bill_month"]) == ["11/2026", "09/2026", "08/2026", "07/2026", "12/2025"]
+    by_month = {row["bill_month"]: row for row in summary_df.to_dict(orient="records")}
+    assert by_month["07/2026"]["bills_generated"] == 2
+    assert by_month["07/2026"]["payment_done"] == 1
+    assert by_month["08/2026"]["bills_generated"] == 1
+    assert by_month["08/2026"]["bills_unbilled"] == 1
+
+
+def test_bill_analytics_normalizes_iso_and_text_months_with_receipts():
+    import pandas as pd
+    from backend.services import bill_analytics_service
+
+    assert bill_analytics_service._canonical_month_label("2026/08") == "08/2026"
+    assert bill_analytics_service._canonical_month_label("Sep 2026") == "09/2026"
+
+    bills_df = pd.DataFrame([
+        {"bill_number": "B1", "consumer_account_no": "A1", "toll_plaza_id": "TP01", "bill_type": "HT", "consumer_scope": "PLAZA", "bill_month": "2026/07", "total_amount_payable": 1000.0, "total_billed_kwh": 100.0, "payment_status": "PAID"},
+        {"bill_number": "B2", "consumer_account_no": "A1", "toll_plaza_id": "TP01", "bill_type": "HT", "consumer_scope": "PLAZA", "bill_month": "2026/08", "total_amount_payable": 2000.0, "total_billed_kwh": 200.0, "payment_status": "PAID"},
+        {"bill_number": "B3", "consumer_account_no": "A1", "toll_plaza_id": "TP01", "bill_type": "HT", "consumer_scope": "PLAZA", "bill_month": "Sep 2026", "total_amount_payable": 3000.0, "total_billed_kwh": 300.0, "payment_status": "UNPAID"},
+    ])
+    receipts_df = pd.DataFrame([
+        {"receipt_no": "R1", "consumer_no": "A1", "bill_month": "07/2026", "amount_paid": 1000.0, "allocated_amount": 1000.0, "unallocated_balance": 0.0, "payment_type": "NEFT"},
+        {"receipt_no": "R2", "consumer_no": "A1", "bill_month": "08/2026", "amount_paid": 2000.0, "allocated_amount": 2000.0, "unallocated_balance": 0.0, "payment_type": "NEFT"},
+        {"receipt_no": "R3", "consumer_no": "A1", "bill_month": "09/2026", "amount_paid": 500.0, "allocated_amount": 0.0, "unallocated_balance": 500.0, "payment_type": "RTGS"},
+    ])
+    consumers_df = pd.DataFrame([{"consumer_account_no": "A1", "toll_plaza_id": "TP01", "bill_type": "HT", "consumer_scope": "PLAZA"}])
+    empty_df = pd.DataFrame()
+
+    with patch("backend.services.bill_analytics_service.get_official_bill_register", return_value=bills_df), \
+         patch("backend.services.bill_analytics_service.get_all_payment_receipts", return_value=receipts_df), \
+         patch("backend.services.bill_analytics_service.get_all_consumer_accounts", return_value=consumers_df), \
+         patch("backend.services.bill_analytics_service.get_bill_review_queue", return_value=empty_df), \
+         patch("backend.services.bill_analytics_service.get_rejected_bills_bucket", return_value=empty_df), \
+         patch("backend.services.bill_analytics_service.get_budget_vs_actual", return_value=empty_df), \
+         patch("backend.services.bill_analytics_service.get_rebate_performance", return_value=empty_df), \
+         patch("backend.services.bill_analytics_service.get_audit_events", return_value=empty_df), \
+         patch("backend.services.bill_analytics_service.get_merged_bill_receipt_reconciliation", return_value=empty_df), \
+         patch("backend.services.bill_analytics_service.get_receipt_reconciliation", return_value=receipts_df), \
+         patch("backend.services.bill_analytics_service.get_month_wise_bill_clearance_summary", return_value=[]):
+        out = bill_analytics_service.compute_comprehensive_bill_analytics()
+
+    assert out["filters"]["available_months"] == ["07/2026", "08/2026", "09/2026"]
+    trend = {row["month"]: row for row in out["monthly_trend"]}
+    assert set(trend.keys()) == {"07/2026", "08/2026", "09/2026"}
+    assert trend["07/2026"]["bill_count"] == 1
+    assert trend["07/2026"]["receipt_count"] == 1
+    assert trend["08/2026"]["bill_count"] == 1
+    assert trend["08/2026"]["receipt_count"] == 1
+    assert trend["09/2026"]["bill_count"] == 1
+    assert trend["09/2026"]["receipt_count"] == 1

@@ -125,6 +125,7 @@ const fetchGetJson = async <T = any>(
         const res = await fetch(url, {
           signal: opts.signal,
           headers: { Accept: 'application/json' },
+          cache: opts.bypassCache || requestEpoch > 0 ? 'no-store' : 'default',
         });
         if (!res.ok) {
           const detail = await extractErrorDetail(res);
