@@ -28,6 +28,7 @@ from bill_extractor.verifier import verify_bill_calculations
 from bill_extractor.zip_handler import extract_pdfs_from_inputs
 
 from core.supabase_manager import get_supabase_client
+from backend.services.bill_analytics_service import _clean_records, _filter_df
 from core.db_sync import (
     _IN_MEMORY_PAYMENT_RECEIPTS,
     _IN_MEMORY_UPLOADED_BILLS,
@@ -565,14 +566,10 @@ def get_register(toll_plaza: str = "ALL", bill_month: str = "ALL", bill_type: st
     if reg_df.empty:
         return {"count": 0, "bills": []}
 
-    if toll_plaza != "ALL" and "toll_plaza_id" in reg_df.columns:
-        reg_df = reg_df[reg_df["toll_plaza_id"] == toll_plaza]
-    if bill_month != "ALL" and "bill_month" in reg_df.columns:
-        reg_df = reg_df[reg_df["bill_month"] == bill_month]
-    if bill_type != "ALL" and "bill_type" in reg_df.columns:
-        reg_df = reg_df[reg_df["bill_type"] == bill_type]
+    # Case/whitespace tolerant filters with cross-format bill month matching
+    reg_df = _filter_df(reg_df, toll_plaza=toll_plaza, bill_type=bill_type, bill_month=bill_month)
 
-    return {"count": len(reg_df), "bills": reg_df.to_dict(orient="records")}
+    return {"count": len(reg_df), "bills": _clean_records(reg_df)}
 
 
 @router.get("/review-queue")
@@ -580,7 +577,7 @@ def get_review_queue():
     q_df = get_bill_review_queue()
     if q_df.empty:
         return {"count": 0, "items": []}
-    return {"count": len(q_df), "items": q_df.to_dict(orient="records")}
+    return {"count": len(q_df), "items": _clean_records(q_df)}
 
 
 @router.post("/review-queue/{candidate_id}/verify-and-post")
@@ -607,7 +604,7 @@ def get_rejected_bucket():
     df = get_rejected_bills_bucket()
     if df.empty:
         return {"count": 0, "items": []}
-    return {"count": len(df), "items": df.to_dict(orient="records")}
+    return {"count": len(df), "items": _clean_records(df)}
 
 
 @router.post("/rejected-bucket/{rejection_id}/restore")
@@ -633,7 +630,7 @@ def get_receipts():
     r_df = get_receipt_reconciliation()
     if r_df.empty:
         return {"count": 0, "receipts": []}
-    return {"count": len(r_df), "receipts": r_df.to_dict(orient="records")}
+    return {"count": len(r_df), "receipts": _clean_records(r_df)}
 
 
 @router.post("/receipts/allocate")

@@ -44,6 +44,8 @@ type EquipmentType = 'eb' | 'dg' | 'solar' | 'transformer' | 'ups';
 const ALL_BILL_COLUMNS: ColumnDef[] = [
   { key: 'consumer_account_no', label: 'Consumer A/C No.', category: 'core' },
   { key: 'bill_month', label: 'Bill Month', category: 'core' },
+  { key: 'bill_issue_date', label: 'Bill Issue Date', category: 'core' },
+  { key: 'due_date', label: 'Due Date', category: 'core' },
   { key: 'bill_number', label: 'Bill Number', category: 'core' },
   { key: 'toll_plaza_id', label: 'Toll Plaza', category: 'core' },
   { key: 'bill_type', label: 'Feeder (HT/LT)', category: 'core' },
@@ -207,6 +209,7 @@ const BILL_PRESETS: Record<string, string[]> = {
   reconciliation: [
     'consumer_account_no',
     'bill_month',
+    'bill_issue_date',
     'bill_number',
     'toll_plaza_id',
     'meter_sl_no',
@@ -256,6 +259,7 @@ const BILL_PRESETS: Record<string, string[]> = {
   audit: [
     'consumer_account_no',
     'bill_number',
+    'bill_issue_date',
     'division_name',
     'sub_division',
     'section',
@@ -349,6 +353,9 @@ const FIELD_ALIAS_MAP: Record<string, string[]> = {
   contract_demand: ['contract_demand_kva', 'Contract Demand', 'Contract Demand (kVA)', 'contract_demand_kw'],
   sanctioned_load_kw: ['Sanctioned Load (KW)', 'sanctioned_load', 'load_kw'],
   total_billed_kwh: ['total_units', 'units_billed', 'Total Units (kWh)'],
+  bill_issue_date: ['Bill Issue Date', 'bill_date', 'issue_date'],
+  due_date: ['Due Date', 'payment_due_date'],
+  rebate_date: ['Rebate Date'],
 };
 
 const resolveFieldValue = (row: any, key: string): any => {
@@ -442,7 +449,6 @@ export const ReportsView: React.FC = () => {
   const [exporting, setExporting] = useState(false);
 
   // Filters State
-  const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
   const [selectedDates, setSelectedDates] = useState<string[]>([]);
   const [expandedMonths, setExpandedMonths] = useState<string[]>([]);
   const [selectedPlazas, setSelectedPlazas] = useState<string[]>([]);
@@ -469,10 +475,8 @@ export const ReportsView: React.FC = () => {
         const rawBills = regRes.bills || [];
         setBillsData(rawBills);
 
-        const months = Array.from(new Set(rawBills.map((b: any) => b.bill_month).filter(Boolean))) as string[];
         const plazas = Array.from(new Set(rawBills.map((b: any) => b.toll_plaza_id).filter(Boolean))) as string[];
         const fyears = Array.from(new Set(rawBills.map((b: any) => b.financial_year).filter(Boolean))) as string[];
-        setSelectedMonths(months);
         setSelectedPlazas(plazas);
         setSelectedFYears(fyears);
       } catch (err) {
@@ -484,18 +488,28 @@ export const ReportsView: React.FC = () => {
     fetchData();
   }, []);
 
-  // Fetch data dynamically on module switch
+  // Fetch data dynamically on module switch and reset all scoped filters to avoid stale state
   const handleSelectModule = async (mod: ModuleType) => {
+    const sameModule = mod === selectedModule;
     setSelectedModule(mod);
     setSearchQuery('');
     setShowColumnPicker(false);
+    if (!sameModule) {
+      setSelectedDates([]);
+      setExpandedMonths([]);
+      setSelectedPlazas([]);
+      setSelectedFYears([]);
+      setSelectedFeeder('ALL');
+      setSelectedScope('ALL');
+      setSelectedPaymentStatus('ALL');
+    }
 
     if (mod === 'bills') {
       setSelectedColumns(BILL_PRESETS.reconciliation);
       const plazas = Array.from(new Set(billsData.map((b) => b.toll_plaza_id).filter(Boolean))) as string[];
-      const months = Array.from(new Set(billsData.map((b) => b.bill_month).filter(Boolean))) as string[];
+      const fyears = Array.from(new Set(billsData.map((b) => b.financial_year).filter(Boolean))) as string[];
       setSelectedPlazas(plazas);
-      setSelectedMonths(months);
+      setSelectedFYears(fyears);
     } else if (mod === 'readings') {
       await fetchEquipmentReadings(selectedEquipment);
     } else if (mod === 'consumers') {
@@ -513,6 +527,9 @@ export const ReportsView: React.FC = () => {
         } finally {
           setLoading(false);
         }
+      } else {
+        const plazas = Array.from(new Set(consumersData.map((c: any) => c.toll_plaza_id).filter(Boolean))) as string[];
+        setSelectedPlazas(plazas);
       }
     } else if (mod === 'receipts') {
       setSelectedColumns(RECEIPT_COLUMNS.map((c) => c.key));
@@ -543,6 +560,9 @@ export const ReportsView: React.FC = () => {
         } finally {
           setLoading(false);
         }
+      } else {
+        const plazas = Array.from(new Set(reviewData.map((c: any) => c.toll_plaza_id).filter(Boolean))) as string[];
+        setSelectedPlazas(plazas);
       }
     }
   };
@@ -550,6 +570,12 @@ export const ReportsView: React.FC = () => {
   const fetchEquipmentReadings = async (eq: EquipmentType) => {
     setSelectedEquipment(eq);
     setSelectedColumns(READING_COLUMNS[eq].map((c) => c.key));
+    setSelectedDates([]);
+    setSelectedPlazas([]);
+    setSelectedFYears([]);
+    setSelectedFeeder('ALL');
+    setSelectedScope('ALL');
+    setSelectedPaymentStatus('ALL');
     setLoading(true);
     try {
       const res = await api.getReadings(eq);
@@ -779,7 +805,8 @@ export const ReportsView: React.FC = () => {
   }, [
     activeRawDataset,
     selectedPlazas,
-    selectedMonths,
+    selectedDates,
+    monthHierarchy,
     selectedFYears,
     selectedFeeder,
     selectedScope,
@@ -1688,7 +1715,9 @@ export const ReportsView: React.FC = () => {
                             <span>No records found matching your selected filters for this module.</span>
                             <button
                               onClick={() => {
-                                setSelectedMonths(distinctMonths);
+                                const allKeys = monthHierarchy.flatMap((m) => m.dates.map((d) => d.rawKey));
+                                setSelectedDates(allKeys);
+                                setExpandedMonths(monthHierarchy.length > 0 ? [monthHierarchy[0].monthKey] : []);
                                 setSelectedPlazas(distinctPlazas);
                                 setSelectedFYears(distinctFYears);
                                 setSelectedFeeder('ALL');

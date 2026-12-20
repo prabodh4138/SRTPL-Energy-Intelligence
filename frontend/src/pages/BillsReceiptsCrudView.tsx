@@ -712,6 +712,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                   <th className="px-3 py-3">Bill Number</th>
                   <th className="px-3 py-3">Consumer A/C</th>
                   <th className="px-3 py-3">Month / Plaza</th>
+                  <th className="px-3 py-3">Bill Issue Date</th>
                   <th className="px-3 py-3 text-right">Units (kWh)</th>
                   <th className="px-3 py-3 text-right">Billed (₹)</th>
                   <th className="px-3 py-3 text-right">Paid (₹)</th>
@@ -722,7 +723,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
               <tbody className="divide-y divide-slate-800/70">
                 {filteredBills.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
+                    <td colSpan={10} className="px-4 py-8 text-center text-slate-500">
                       No bills match the search or filters.
                     </td>
                   </tr>
@@ -752,6 +753,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                       <td className="px-3 py-3 font-mono text-slate-400">
                         {b.bill_month} · <span className="text-emerald-400">{b.toll_plaza_id || 'TP01'}</span> ({b.bill_type || 'LT'})
                       </td>
+                      <td className="px-3 py-3 font-mono text-slate-300">{b.bill_issue_date || '—'}</td>
                       <td className="px-3 py-3 text-right font-mono text-teal-300">
                         {Number(b.total_billed_kwh || b.slab_normal_kwh || 0).toLocaleString('en-IN')}
                       </td>
@@ -1201,6 +1203,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                 ['Customer Service', fmtMoney(viewBill.customer_service_charge)],
                 ['DPS Penalty', fmtMoney(viewBill.dps_rs)],
                 ['Prompt Rebate', fmtMoney(viewBill.prompt_rebate)],
+                ['Bill Issue Date', viewBill.bill_issue_date || '—'],
                 ['Rebate Date', viewBill.rebate_date || '—'],
                 ['Due Date', viewBill.due_date || '—'],
                 ['Meter Sl. No.', viewBill.meter_sl_no || '—'],
@@ -1350,6 +1353,15 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                 </div>
               ))}
 
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Bill Issue Date</label>
+                <input
+                  value={billModal.form.bill_issue_date || ''}
+                  onChange={(e) => setBillModal({ ...billModal, form: { ...billModal.form, bill_issue_date: e.target.value } })}
+                  placeholder="DD/MM/YYYY"
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                />
+              </div>
               <div>
                 <label className="block text-slate-400 mb-1 font-semibold">Rebate Date</label>
                 <input

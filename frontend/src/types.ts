@@ -42,6 +42,8 @@ export interface OfficialBill {
   bill_month: string;
   toll_plaza_id?: string;
   bill_type?: string;
+  due_date?: string;
+  bill_issue_date?: string;
   bill_basis?: string;
   rebate_date?: string;
   prompt_rebate?: number;
@@ -97,6 +99,8 @@ export interface MergedReconciliationItem {
   bill_type?: string;
   consumer_scope?: string;
   meter_sl_no?: string;
+  bill_issue_date?: string;
+  due_date?: string;
   rebate_date?: string;
   prompt_rebate?: number;
   rebate_status?: string;

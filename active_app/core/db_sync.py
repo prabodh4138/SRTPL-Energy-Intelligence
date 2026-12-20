@@ -6127,6 +6127,78 @@ def get_missing_bills_kpi(kpi_df: pd.DataFrame, target_months: list[str] | None 
 
 
 
+_REGISTER_DATE_BLANKS = {"", "—", "-", "none", "nan", "nat", "null"}
+
+
+def _clean_register_date_value(value: Any) -> str:
+    """Return a clean display string for an issue/due date cell, or '' when blank."""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return "" if text.lower() in _REGISTER_DATE_BLANKS else text
+
+
+def _enrich_official_register_dates(df: pd.DataFrame) -> pd.DataFrame:
+    """Fill bill_issue_date / due_date missing from vw_official_bill_register using energy_bills."""
+    if df.empty or "bill_number" not in df.columns:
+        return df
+    out = df.copy()
+    existing_issue = out["bill_issue_date"].tolist() if "bill_issue_date" in out.columns else [None] * len(out)
+    existing_due = out["due_date"].tolist() if "due_date" in out.columns else [None] * len(out)
+    needs_issue = any(not _clean_register_date_value(v) for v in existing_issue)
+    needs_due = any(not _clean_register_date_value(v) for v in existing_due)
+    if not (needs_issue or needs_due):
+        return out
+
+    issue_map: dict[str, str] = {}
+    due_map: dict[str, str] = {}
+
+    def _collect_from(src: pd.DataFrame) -> None:
+        if src is None or src.empty or "bill_number" not in src.columns:
+            return
+        issue_col = next((c for c in ("bill_issue_date", "Bill Issue Date", "bill_date") if c in src.columns), None)
+        due_col = next((c for c in ("due_date", "Due Date") if c in src.columns), None)
+        for rec in src.to_dict(orient="records"):
+            bno = str(rec.get("bill_number") or "").strip()
+            if not bno:
+                continue
+            if issue_col and bno not in issue_map:
+                val = _clean_register_date_value(rec.get(issue_col))
+                if val:
+                    issue_map[bno] = val
+            if due_col and bno not in due_map:
+                val = _clean_register_date_value(rec.get(due_col))
+                if val:
+                    due_map[bno] = val
+
+    try:
+        _collect_from(get_all_energy_bills())
+    except Exception:
+        pass
+
+    if (needs_issue and not issue_map) or (needs_due and not due_map):
+        try:
+            _collect_from(get_unified_billing_kpi_dataset())
+        except Exception:
+            pass
+
+    bnos = out["bill_number"].astype(str).str.strip().tolist()
+    out["bill_issue_date"] = [
+        _clean_register_date_value(existing) or issue_map.get(bno, "")
+        for existing, bno in zip(existing_issue, bnos)
+    ]
+    out["due_date"] = [
+        _clean_register_date_value(existing) or due_map.get(bno, "")
+        for existing, bno in zip(existing_due, bnos)
+    ]
+    return out
+
+
 def _ensure_official_register_columns(df: pd.DataFrame) -> pd.DataFrame:
 
     """Guarantees presence and strict accuracy of all 13 extra fields, bill_type (HT/LT),
@@ -6509,7 +6581,16 @@ def _ensure_official_register_columns(df: pd.DataFrame) -> pd.DataFrame:
         r["Source File"] = r["source_filename"]
         r["Bill Period"] = str(r.get("bill_period") or "—")
         r["Bill Days"] = str(r.get("bill_days") or "—")
-        r["Due Date"] = str(r.get("due_date") or r.get("rebate_date") or "—")
+        issue_date = (
+            _clean_register_date_value(r.get("bill_issue_date"))
+            or _clean_register_date_value(r.get("Bill Issue Date"))
+            or _clean_register_date_value(r.get("bill_date"))
+        )
+        r["bill_issue_date"] = issue_date or "—"
+        r["Bill Issue Date"] = r["bill_issue_date"]
+        due_date = _clean_register_date_value(r.get("due_date")) or _clean_register_date_value(r.get("Due Date"))
+        r["due_date"] = due_date
+        r["Due Date"] = due_date or _clean_register_date_value(r.get("rebate_date")) or "—"
 
 
 
@@ -6558,7 +6639,7 @@ def get_official_bill_register() -> pd.DataFrame:
             try:
                 res = client.table("vw_official_bill_register").select("*").execute()
                 if res.data:
-                    return _ensure_official_register_columns(pd.DataFrame(res.data))
+                    return _ensure_official_register_columns(_enrich_official_register_dates(pd.DataFrame(res.data)))
             except Exception as exc:
                 _note_relation_error("vw_official_bill_register", exc, client)
 
@@ -6571,7 +6652,7 @@ def get_official_bill_register() -> pd.DataFrame:
             cond = cond & (~kpi_df["is_voided"].astype(bool))
         if "superseded_by_bill_number" in kpi_df.columns:
             cond = cond & (kpi_df["superseded_by_bill_number"].fillna("").str.strip() == "")
-        return _ensure_official_register_columns(kpi_df[cond].copy())
+        return _ensure_official_register_columns(_enrich_official_register_dates(kpi_df[cond].copy()))
 
     return _cached_df_call("official_register", client, _load_official, ttl=20.0)
 

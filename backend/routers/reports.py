@@ -28,6 +28,7 @@ from core.db_sync import (
     get_month_wise_bill_clearance_summary,
     get_unbilled_consumers_for_month,
 )
+from backend.services.bill_analytics_service import _clean_records
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
 
@@ -110,7 +111,7 @@ def download_bills_excel():
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         # Sheet 1: Comprehensive official data (includes bill_type, consumer_scope, sanctioned_load_kw & all 13 fields)
-        df.to_excel(writer, index=False, sheet_name="Official_Energy_Bills")
+        _sanitize_df_for_export(df).to_excel(writer, index=False, sheet_name="Official_Energy_Bills")
 
         # Sheet 2: Executive Presentation with Formatted Column Titles
         if not df.empty and "bill_number" in df.columns:
@@ -129,6 +130,8 @@ def download_bills_excel():
                 "cuml_md_kw": "CUML MD-KW",
                 "section": "Section",
                 "sub_division": "Sub-Division",
+                "bill_issue_date": "Bill Issue Date",
+                "due_date": "Due Date",
                 "rebate_date": "Rebate Date",
                 "meter_sl_no": "Meter Sl. No.",
                 "dps_rs": "DPS (Rs.)",
@@ -148,7 +151,7 @@ def download_bills_excel():
             }
             exec_cols = [c for c in column_map.keys() if c in df.columns]
             exec_df = df[exec_cols].rename(columns=column_map)
-            exec_df.to_excel(writer, index=False, sheet_name="Executive_Summary")
+            _sanitize_df_for_export(exec_df).to_excel(writer, index=False, sheet_name="Executive_Summary")
 
     headers = {"Content-Disposition": 'attachment; filename="SRTPL_Official_Energy_Bills.xlsx"'}
     return Response(content=output.getvalue(), headers=headers, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -187,7 +190,7 @@ def download_consumers_excel():
 @router.get("/merged-reconciliation")
 def get_merged_reconciliation_endpoint():
     df = get_merged_bill_receipt_reconciliation()
-    return {"records": df.to_dict(orient="records")}
+    return {"records": _clean_records(df)}
 
 
 @router.get("/download-merged-reconciliation-excel")
@@ -198,7 +201,7 @@ def download_merged_reconciliation_excel():
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Unified_Reconciliation")
+        _sanitize_df_for_export(df).to_excel(writer, index=False, sheet_name="Unified_Reconciliation")
         ws = writer.sheets["Unified_Reconciliation"]
         hdr_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
         hdr_font = Font(name="Arial", size=10, bold=True, color="F8FAFC")
@@ -231,7 +234,7 @@ def download_receipts_excel():
         raise HTTPException(status_code=400, detail="Cannot export: No payment receipts are recorded in database.")
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Payment_Receipts")
+        _sanitize_df_for_export(df).to_excel(writer, index=False, sheet_name="Payment_Receipts")
     headers = {"Content-Disposition": 'attachment; filename="SRTPL_Payment_Receipts_Register.xlsx"'}
     return Response(content=output.getvalue(), headers=headers, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
@@ -312,6 +315,9 @@ COLUMN_ALIASES: dict[str, list[str]] = {
     "total_amount_payable": ["Total Payable (₹)", "total_payable"],
     "amount_paid": ["Amount Paid (₹)", "amount_paid_rs", "total_paid"],
     "outstanding_balance": ["Outstanding Balance (₹)", "balance_amount", "balance"],
+    "bill_issue_date": ["Bill Issue Date", "bill_date", "issue_date"],
+    "due_date": ["Due Date", "payment_due_date"],
+    "rebate_date": ["Rebate Date"],
 }
 
 
@@ -336,7 +342,7 @@ def export_custom_report(payload: CustomExportPayload):
                     if r.get(alias) is not None and str(r.get(alias)).strip() != "":
                         val = r.get(alias)
                         break
-            row_dict[display_name] = "" if val is None else val
+            row_dict[display_name] = "" if val is None else _neutralize_spreadsheet_cell(val)
         data_list.append(row_dict)
 
     df = pd.DataFrame(data_list)
@@ -437,14 +443,14 @@ def export_custom_report(payload: CustomExportPayload):
 def get_month_wise_clearance_api():
     """Authoritative dynamic month-wise bill clearance summary."""
     df = get_month_wise_bill_clearance_summary()
-    return {"summary": df.to_dict(orient="records")}
+    return {"summary": _clean_records(df)}
 
 
 @router.get("/unbilled-consumers/{bill_month:path}")
 def get_unbilled_consumers_api(bill_month: str):
     """Returns unbilled consumer accounts from 60 master roster for specified month."""
     df = get_unbilled_consumers_for_month(bill_month)
-    return {"unbilled": df.to_dict(orient="records")}
+    return {"unbilled": _clean_records(df)}
 
 
 @router.get("/download-month-wise-excel")
@@ -458,8 +464,8 @@ def download_month_wise_excel():
     
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        summary_df.to_excel(writer, index=False, sheet_name="Month_Clearance_Summary")
-        merged_df.to_excel(writer, index=False, sheet_name="Merged_Reconciliation")
+        _sanitize_df_for_export(summary_df).to_excel(writer, index=False, sheet_name="Month_Clearance_Summary")
+        _sanitize_df_for_export(merged_df).to_excel(writer, index=False, sheet_name="Merged_Reconciliation")
     output.seek(0)
     
     headers = {"Content-Disposition": 'attachment; filename="SRTPL_Month_Wise_Clearance_Summary.xlsx"'}

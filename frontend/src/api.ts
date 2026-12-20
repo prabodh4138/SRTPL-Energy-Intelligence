@@ -33,8 +33,214 @@ export const getApiBase = (): string => {
   return 'http://localhost:8000/api';
 };
 
+// ---------------------------------------------------------------------------
+// HTTP client helpers: GET cache + in-flight dedupe + retry + cancellation,
+// and Idempotency-Key protected mutations.
+// ---------------------------------------------------------------------------
+
+const GET_CACHE_TTL_MS = 15_000;
+const GET_RETRIES = 2;
+const MUTATION_RETRIES = 2;
+const RETRY_BASE_DELAY_MS = 250;
+
+interface CacheEntry {
+  data: any;
+  expiresAt: number;
+}
+
+const getCache = new Map<string, CacheEntry>();
+const inFlightGets = new Map<string, Promise<any>>();
+let cacheEpoch = 0;
+
+export const clearApiCache = (): void => {
+  cacheEpoch += 1;
+  getCache.clear();
+  inFlightGets.clear();
+};
+
+const delay = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+const createIdempotencyKey = (): string => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `srtpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+};
+
+const isRetryableStatus = (status: number): boolean => status >= 500 || status === 429 || status === 408;
+
+const extractErrorDetail = async (res: Response): Promise<string | null> => {
+  try {
+    const body = await res.json();
+    if (body && typeof body.detail === 'string') return body.detail;
+    if (body && typeof body.message === 'string') return body.message;
+  } catch {
+    // Response body is not JSON
+  }
+  return null;
+};
+
+const fetchGetJson = async <T = any>(
+  url: string,
+  opts: { signal?: AbortSignal; bypassCache?: boolean; ttlMs?: number; retries?: number } = {}
+): Promise<T> => {
+  const now = Date.now();
+  if (!opts.bypassCache) {
+    const hit = getCache.get(url);
+    if (hit && hit.expiresAt > now) {
+      return hit.data as T;
+    }
+  }
+
+  if (!opts.signal && !opts.bypassCache) {
+    const pending = inFlightGets.get(url);
+    if (pending) return pending as Promise<T>;
+  }
+
+  const requestEpoch = cacheEpoch;
+  const run = async (): Promise<T> => {
+    const retries = opts.retries ?? GET_RETRIES;
+    let attempt = 0;
+    for (;;) {
+      if (opts.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      try {
+        const res = await fetch(url, {
+          signal: opts.signal,
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok) {
+          const detail = await extractErrorDetail(res);
+          const err = new Error(detail || `Request failed (HTTP ${res.status})`) as Error & {
+            status?: number;
+            retryable?: boolean;
+          };
+          err.status = res.status;
+          err.retryable = isRetryableStatus(res.status);
+          throw err;
+        }
+        const data = (await res.json()) as T;
+        if (requestEpoch === cacheEpoch) {
+          getCache.set(url, { data, expiresAt: Date.now() + (opts.ttlMs ?? GET_CACHE_TTL_MS) });
+        }
+        return data;
+      } catch (e: any) {
+        if (e?.name === 'AbortError' || opts.signal?.aborted) throw e;
+        const status = Number(e?.status) || 0;
+        const retryable = e?.retryable === true || status === 0 || isRetryableStatus(status);
+        if (retryable && attempt < retries) {
+          attempt += 1;
+          await delay(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), opts.signal);
+          continue;
+        }
+        throw e;
+      }
+    }
+  };
+
+  const promise = run();
+  if (!opts.signal && !opts.bypassCache) {
+    inFlightGets.set(url, promise);
+    promise
+      .finally(() => {
+        if (inFlightGets.get(url) === promise) inFlightGets.delete(url);
+      })
+      .catch(() => undefined);
+  }
+  return promise;
+};
+
+const mutateJson = async <T = any>(
+  url: string,
+  init: {
+    method: 'POST' | 'PUT' | 'DELETE';
+    body?: BodyInit;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+    retries?: number;
+  }
+): Promise<T> => {
+  const idempotencyKey = createIdempotencyKey();
+  const retries = init.retries ?? MUTATION_RETRIES;
+  let attempt = 0;
+
+  for (;;) {
+    if (init.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      const res = await fetch(url, {
+        method: init.method,
+        headers: {
+          Accept: 'application/json',
+          'Idempotency-Key': idempotencyKey,
+          ...(init.headers || {}),
+        },
+        body: init.body,
+        signal: init.signal,
+      });
+      const payload = (await res.json().catch(() => ({}))) as any;
+      if (!res.ok) {
+        const err = new Error(payload?.detail || `Request failed (HTTP ${res.status})`) as Error & {
+          status?: number;
+          retryable?: boolean;
+        };
+        err.status = res.status;
+        err.retryable = isRetryableStatus(res.status);
+        throw err;
+      }
+      clearApiCache();
+      return payload as T;
+    } catch (e: any) {
+      if (e?.name === 'AbortError' || init.signal?.aborted) throw e;
+      const status = Number(e?.status) || 0;
+      const retryable = e?.retryable === true || status === 0 || isRetryableStatus(status);
+      if (retryable && attempt < retries) {
+        attempt += 1;
+        await delay(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), init.signal);
+        continue;
+      }
+      throw e;
+    }
+  }
+};
+
+const buildUrl = (path: string, params?: Record<string, string | number | boolean | undefined>): string => {
+  const base = `${getApiBase()}${path}`;
+  if (!params) return base;
+  const search = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    search.set(key, String(value ?? ''));
+  });
+  const qs = search.toString();
+  return qs ? `${base}?${qs}` : base;
+};
+
+const jsonBody = (payload: unknown): { headers: Record<string, string>; body: string } => ({
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(payload),
+});
+
 export const api = {
   getApiBase,
+  clearCache: clearApiCache,
   setApiBase: (url: string) => {
     if (typeof window !== 'undefined') {
       const clean = url.trim();
@@ -45,6 +251,7 @@ export const api = {
       } else {
         throw new Error('Invalid backend URL: must start with http:// or https://');
       }
+      clearApiCache();
     }
   },
 
@@ -78,31 +285,19 @@ export const api = {
   },
 
   // Dashboard
-  getDashboard: async (plaza = 'ALL', month = 'ALL', type = 'ALL') => {
-    const params = new URLSearchParams({ toll_plaza: plaza, bill_month: month, bill_type: type });
-    const res = await fetch(`${getApiBase()}/dashboard/summary?${params}`);
-    return await res.json();
-  },
+  getDashboard: (plaza = 'ALL', month = 'ALL', type = 'ALL') =>
+    fetchGetJson(buildUrl('/dashboard/summary', { toll_plaza: plaza, bill_month: month, bill_type: type })),
 
   // Readings
-  getReadings: async (assetType: string) => {
-    const res = await fetch(`${getApiBase()}/readings/${assetType}`);
-    return await res.json();
-  },
-  addReading: async (assetType: string, payload: { meter_code: string; plaza: string; reading_value: number; notes?: string }) => {
-    const res = await fetch(`${getApiBase()}/readings/${assetType}`, {
+  getReadings: (assetType: string) => fetchGetJson(buildUrl(`/readings/${assetType}`)),
+  addReading: (assetType: string, payload: { meter_code: string; plaza: string; reading_value: number; notes?: string }) =>
+    mutateJson(buildUrl(`/readings/${assetType}`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return await res.json();
-  },
+      ...jsonBody(payload),
+    }),
 
   // Validation
-  getValidation: async () => {
-    const res = await fetch(`${getApiBase()}/validation/summary`);
-    return await res.json();
-  },
+  getValidation: () => fetchGetJson(buildUrl('/validation/summary')),
 
   // Bills Reconciliation Stream (Real-time per-bill extraction progress)
   uploadBillsStream: async (
@@ -123,6 +318,7 @@ export const api = {
 
     const response = await fetch(`${getApiBase()}/bills/upload-stream`, {
       method: 'POST',
+      headers: { 'Idempotency-Key': createIdempotencyKey() },
       body: formData,
     });
 
@@ -131,7 +327,9 @@ export const api = {
       try {
         const err = await response.json();
         msg = err.detail || msg;
-      } catch {}
+      } catch {
+        // Ignore non-JSON error body
+      }
       throw new Error(msg);
     }
 
@@ -167,6 +365,7 @@ export const api = {
       }
     }
 
+    clearApiCache();
     return (
       finalSummary || {
         processed: 0,
@@ -198,6 +397,7 @@ export const api = {
       }
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `${getApiBase()}/bills/upload`);
+      xhr.setRequestHeader('Idempotency-Key', createIdempotencyKey());
 
       if (onProgress) {
         xhr.upload.onprogress = (event) => {
@@ -211,6 +411,7 @@ export const api = {
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) {
           try {
+            clearApiCache();
             resolve(JSON.parse(xhr.responseText));
           } catch {
             reject(new Error('Invalid JSON response from server'));
@@ -229,60 +430,31 @@ export const api = {
       xhr.send(formData);
     });
   },
-  getOfficialRegister: async (plaza = 'ALL', month = 'ALL', type = 'ALL') => {
-    const params = new URLSearchParams({ toll_plaza: plaza, bill_month: month, bill_type: type });
-    const res = await fetch(`${getApiBase()}/bills/register?${params}`);
-    return await res.json();
-  },
-  getReviewQueue: async () => {
-    const res = await fetch(`${getApiBase()}/bills/review-queue`);
-    return await res.json();
-  },
-  postReviewCandidate: async (candidateId: string, corrections = {}) => {
-    const res = await fetch(`${getApiBase()}/bills/review-queue/${candidateId}/verify-and-post`, {
+  getOfficialRegister: (plaza = 'ALL', month = 'ALL', type = 'ALL') =>
+    fetchGetJson(buildUrl('/bills/register', { toll_plaza: plaza, bill_month: month, bill_type: type })),
+  getReviewQueue: () => fetchGetJson(buildUrl('/bills/review-queue')),
+  postReviewCandidate: (candidateId: string, corrections = {}) =>
+    mutateJson(buildUrl(`/bills/review-queue/${candidateId}/verify-and-post`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ corrections }),
-    });
-    return await res.json();
-  },
-  deleteReviewCandidate: async (candidateId: string) => {
-    const res = await fetch(`${getApiBase()}/bills/review-queue/${candidateId}/delete`, {
+      ...jsonBody({ corrections }),
+    }),
+  deleteReviewCandidate: (candidateId: string) =>
+    mutateJson(buildUrl(`/bills/review-queue/${candidateId}/delete`), { method: 'POST' }),
+  voidBill: (billNumber: string, reason = 'Voided by operator') =>
+    mutateJson(buildUrl(`/bills/register/${encodeURIComponent(billNumber)}/void`, { reason }), { method: 'POST' }),
+  getReceipts: () => fetchGetJson(buildUrl('/bills/receipts')),
+  allocateReceipt: (payload: { receipt_no: string; bill_number: string; allocation_amount: number; notes?: string }) =>
+    mutateJson(buildUrl('/bills/receipts/allocate'), {
       method: 'POST',
-    });
-    return await res.json();
-  },
-  voidBill: async (billNumber: string, reason = 'Voided by operator') => {
-    const res = await fetch(`${getApiBase()}/bills/register/${encodeURIComponent(billNumber)}/void?reason=${encodeURIComponent(reason)}`, {
-      method: 'POST',
-    });
-    return await res.json();
-  },
-  getReceipts: async () => {
-    const res = await fetch(`${getApiBase()}/bills/receipts`);
-    return await res.json();
-  },
-  allocateReceipt: async (payload: { receipt_no: string; bill_number: string; allocation_amount: number; notes?: string }) => {
-    const res = await fetch(`${getApiBase()}/bills/receipts/allocate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return await res.json();
-  },
+      ...jsonBody(payload),
+    }),
 
   // Consumers
-  getConsumers: async (plaza = 'ALL', type = 'ALL') => {
-    const params = new URLSearchParams({ plaza, bill_type: type });
-    const res = await fetch(`${getApiBase()}/consumers/?${params}`);
-    return await res.json();
-  },
+  getConsumers: (plaza = 'ALL', type = 'ALL') =>
+    fetchGetJson(buildUrl('/consumers/', { plaza, bill_type: type })),
 
   // Reports
-  getReportsSummary: async () => {
-    const res = await fetch(`${getApiBase()}/reports/summary`);
-    return await res.json();
-  },
+  getReportsSummary: () => fetchGetJson(buildUrl('/reports/summary')),
   exportCustomReport: async (payload: {
     format: 'xlsx' | 'csv';
     title: string;
@@ -292,7 +464,10 @@ export const api = {
   }) => {
     const res = await fetch(`${getApiBase()}/reports/custom-export`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': createIdempotencyKey(),
+      },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -331,9 +506,8 @@ export const api = {
     return `${getApiBase()}/reports/download-merged-reconciliation-csv`;
   },
   getMergedReconciliation: async (): Promise<{ records: any[] }> => {
-    const res = await fetch(`${getApiBase()}/reports/merged-reconciliation`);
-    if (!res.ok) throw new Error('Failed to fetch merged reconciliation');
-    return res.json();
+    const res = await fetchGetJson(buildUrl('/reports/merged-reconciliation'));
+    return res;
   },
   get downloadMonthWiseExcelUrl() {
     return `${getApiBase()}/reports/download-month-wise-excel`;
@@ -342,14 +516,12 @@ export const api = {
     return `${getApiBase()}/reports/download-month-wise-csv`;
   },
   getMonthWiseClearance: async (): Promise<{ summary: any[] }> => {
-    const res = await fetch(`${getApiBase()}/reports/month-wise-clearance`);
-    if (!res.ok) throw new Error('Failed to fetch month-wise clearance');
-    return res.json();
+    const res = await fetchGetJson(buildUrl('/reports/month-wise-clearance'));
+    return res;
   },
   getUnbilledConsumers: async (month: string): Promise<{ unbilled: any[] }> => {
-    const res = await fetch(`${getApiBase()}/reports/unbilled-consumers/${encodeURIComponent(month)}`);
-    if (!res.ok) throw new Error('Failed to fetch unbilled consumers');
-    return res.json();
+    const res = await fetchGetJson(buildUrl(`/reports/unbilled-consumers/${encodeURIComponent(month)}`));
+    return res;
   },
 
   // --- SRTPL Energy Bills & Receipts Analytics + Full CRUD APIs ---
@@ -364,239 +536,112 @@ export const api = {
     },
     signal?: AbortSignal
   ) => {
-    const params = new URLSearchParams({
+    const params: Record<string, string | boolean> = {
       toll_plaza: filters?.toll_plaza || 'ALL',
       bill_type: filters?.bill_type || 'ALL',
       bill_month: filters?.bill_month || 'ALL',
       consumer_scope: filters?.consumer_scope || 'ALL',
       payment_status: filters?.payment_status || 'ALL',
-    });
+    };
     if (filters?.refresh) {
-      params.set('refresh', 'true');
+      params.refresh = true;
     }
-    const res = await fetch(`${getApiBase()}/bills/analytics?${params}`, { signal });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || `Failed to load analytics (HTTP ${res.status})`);
-    }
-    return await res.json();
-  },
-
-  getBillByNumber: async (billNumber: string) => {
-    const res = await fetch(`${getApiBase()}/bills/register/${encodeURIComponent(billNumber)}`);
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || `Failed to fetch bill #${billNumber}`);
-    }
-    return await res.json();
-  },
-
-  createBill: async (payload: Record<string, any>) => {
-    const res = await fetch(`${getApiBase()}/bills/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    return fetchGetJson(buildUrl('/bills/analytics', params), {
+      signal,
+      bypassCache: Boolean(filters?.refresh),
+      ttlMs: filters?.refresh ? 0 : GET_CACHE_TTL_MS,
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to create bill');
-    }
-    return await res.json();
   },
 
-  updateBill: async (billNumber: string, payload: Record<string, any>) => {
-    const res = await fetch(`${getApiBase()}/bills/register/${encodeURIComponent(billNumber)}`, {
+  getBillByNumber: (billNumber: string) =>
+    fetchGetJson(buildUrl(`/bills/register/${encodeURIComponent(billNumber)}`)),
+
+  createBill: (payload: Record<string, any>) =>
+    mutateJson(buildUrl('/bills/register'), {
+      method: 'POST',
+      ...jsonBody(payload),
+    }),
+
+  updateBill: (billNumber: string, payload: Record<string, any>) =>
+    mutateJson(buildUrl(`/bills/register/${encodeURIComponent(billNumber)}`), {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to update bill');
-    }
-    return await res.json();
-  },
+      ...jsonBody(payload),
+    }),
 
-  deleteBill: async (billNumber: string) => {
-    const res = await fetch(`${getApiBase()}/bills/register/${encodeURIComponent(billNumber)}`, {
-      method: 'DELETE',
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to delete bill');
-    }
-    return await res.json();
-  },
+  deleteBill: (billNumber: string) =>
+    mutateJson(buildUrl(`/bills/register/${encodeURIComponent(billNumber)}`), { method: 'DELETE' }),
 
-  bulkDeleteBills: async (billNumbers: string[], reason = 'Bulk deleted from CRUD Manager') => {
-    const res = await fetch(`${getApiBase()}/bills/register/bulk-delete`, {
+  bulkDeleteBills: (billNumbers: string[], reason = 'Bulk deleted from CRUD Manager') =>
+    mutateJson(buildUrl('/bills/register/bulk-delete'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bill_numbers: billNumbers, reason }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed bulk delete');
-    }
-    return await res.json();
-  },
+      ...jsonBody({ bill_numbers: billNumbers, reason }),
+    }),
 
-  createReceipt: async (payload: Record<string, any>) => {
-    const res = await fetch(`${getApiBase()}/bills/receipts`, {
+  createReceipt: (payload: Record<string, any>) =>
+    mutateJson(buildUrl('/bills/receipts'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to create receipt');
-    }
-    return await res.json();
-  },
+      ...jsonBody(payload),
+    }),
 
-  updateReceipt: async (receiptNo: string, payload: Record<string, any>) => {
-    const res = await fetch(`${getApiBase()}/bills/receipts/${encodeURIComponent(receiptNo)}`, {
+  updateReceipt: (receiptNo: string, payload: Record<string, any>) =>
+    mutateJson(buildUrl(`/bills/receipts/${encodeURIComponent(receiptNo)}`), {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to update receipt');
-    }
-    return await res.json();
-  },
+      ...jsonBody(payload),
+    }),
 
-  deleteReceipt: async (receiptNo: string) => {
-    const res = await fetch(`${getApiBase()}/bills/receipts/${encodeURIComponent(receiptNo)}`, {
-      method: 'DELETE',
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to delete receipt');
-    }
-    return await res.json();
-  },
+  deleteReceipt: (receiptNo: string) =>
+    mutateJson(buildUrl(`/bills/receipts/${encodeURIComponent(receiptNo)}`), { method: 'DELETE' }),
 
-  getAllocations: async () => {
-    const res = await fetch(`${getApiBase()}/bills/allocations`);
-    if (!res.ok) throw new Error('Failed to load allocations');
-    return await res.json();
-  },
+  getAllocations: () => fetchGetJson(buildUrl('/bills/allocations')),
 
-  deleteAllocation: async (allocationId: string) => {
-    const res = await fetch(`${getApiBase()}/bills/allocations/${encodeURIComponent(allocationId)}`, {
-      method: 'DELETE',
-    });
-    if (!res.ok) throw new Error('Failed to delete allocation');
-    return await res.json();
-  },
+  deleteAllocation: (allocationId: string) =>
+    mutateJson(buildUrl(`/bills/allocations/${encodeURIComponent(allocationId)}`), { method: 'DELETE' }),
 
-  createConsumer: async (payload: Record<string, any>) => {
-    const res = await fetch(`${getApiBase()}/consumers/`, {
+  createConsumer: (payload: Record<string, any>) =>
+    mutateJson(buildUrl('/consumers/'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to create consumer account');
-    }
-    return await res.json();
-  },
+      ...jsonBody(payload),
+    }),
 
-  updateConsumer: async (consumerAccountNo: string, payload: Record<string, any>) => {
-    const res = await fetch(`${getApiBase()}/consumers/${encodeURIComponent(consumerAccountNo)}`, {
+  updateConsumer: (consumerAccountNo: string, payload: Record<string, any>) =>
+    mutateJson(buildUrl(`/consumers/${encodeURIComponent(consumerAccountNo)}`), {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to update consumer account');
-    }
-    return await res.json();
-  },
+      ...jsonBody(payload),
+    }),
 
-  deleteConsumer: async (consumerAccountNo: string) => {
-    const res = await fetch(`${getApiBase()}/consumers/${encodeURIComponent(consumerAccountNo)}`, {
-      method: 'DELETE',
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to delete consumer account');
-    }
-    return await res.json();
-  },
+  deleteConsumer: (consumerAccountNo: string) =>
+    mutateJson(buildUrl(`/consumers/${encodeURIComponent(consumerAccountNo)}`), { method: 'DELETE' }),
 
-  getBudgets: async () => {
-    const res = await fetch(`${getApiBase()}/bills/budgets`);
-    if (!res.ok) throw new Error('Failed to load budgets');
-    return await res.json();
-  },
+  getBudgets: () => fetchGetJson(buildUrl('/bills/budgets')),
 
-  upsertBudget: async (payload: {
+  upsertBudget: (payload: {
     financial_year: string;
     bill_month: string;
     toll_plaza_id: string;
     bill_type: string;
     budget_amount: number;
-  }) => {
-    const res = await fetch(`${getApiBase()}/bills/budgets`, {
+  }) =>
+    mutateJson(buildUrl('/bills/budgets'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to save budget');
-    }
-    return await res.json();
-  },
+      ...jsonBody(payload),
+    }),
 
-  deleteBudget: async (budgetId: string) => {
-    const res = await fetch(`${getApiBase()}/bills/budgets/${encodeURIComponent(budgetId)}`, {
-      method: 'DELETE',
-    });
-    if (!res.ok) throw new Error('Failed to delete budget');
-    return await res.json();
-  },
+  deleteBudget: (budgetId: string) =>
+    mutateJson(buildUrl(`/bills/budgets/${encodeURIComponent(budgetId)}`), { method: 'DELETE' }),
 
-  getBillAuditLog: async (limit = 100) => {
-    const res = await fetch(`${getApiBase()}/bills/audit-log?limit=${limit}`);
-    if (!res.ok) throw new Error('Failed to load audit log');
-    return await res.json();
-  },
+  getBillAuditLog: (limit = 100) => fetchGetJson(buildUrl('/bills/audit-log', { limit })),
 
-  getRejectedBucket: async () => {
-    const res = await fetch(`${getApiBase()}/bills/rejected-bucket`);
-    if (!res.ok) throw new Error('Failed to load rejected bucket');
-    return await res.json();
-  },
+  getRejectedBucket: () => fetchGetJson(buildUrl('/bills/rejected-bucket')),
 
-  rejectReviewCandidate: async (candidateId: string, reason = 'Operator rejected') => {
-    const res = await fetch(`${getApiBase()}/bills/review-queue/${encodeURIComponent(candidateId)}/reject`, {
+  rejectReviewCandidate: (candidateId: string, reason = 'Operator rejected') =>
+    mutateJson(buildUrl(`/bills/review-queue/${encodeURIComponent(candidateId)}/reject`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reason }),
-    });
-    if (!res.ok) throw new Error('Failed to reject candidate');
-    return await res.json();
-  },
+      ...jsonBody({ reason }),
+    }),
 
-  restoreRejectedCandidate: async (rejectionId: string) => {
-    const res = await fetch(`${getApiBase()}/bills/rejected-bucket/${encodeURIComponent(rejectionId)}/restore`, {
-      method: 'POST',
-    });
-    if (!res.ok) throw new Error('Failed to restore candidate');
-    return await res.json();
-  },
+  restoreRejectedCandidate: (rejectionId: string) =>
+    mutateJson(buildUrl(`/bills/rejected-bucket/${encodeURIComponent(rejectionId)}/restore`), { method: 'POST' }),
 
-  purgeRejectedCandidate: async (rejectionId: string) => {
-    const res = await fetch(`${getApiBase()}/bills/rejected-bucket/${encodeURIComponent(rejectionId)}`, {
-      method: 'DELETE',
-    });
-    if (!res.ok) throw new Error('Failed to delete rejected candidate');
-    return await res.json();
-  },
+  purgeRejectedCandidate: (rejectionId: string) =>
+    mutateJson(buildUrl(`/bills/rejected-bucket/${encodeURIComponent(rejectionId)}`), { method: 'DELETE' }),
 };

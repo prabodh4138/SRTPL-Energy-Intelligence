@@ -1,4 +1,6 @@
+from collections import OrderedDict
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 import os
 import sys
@@ -8,6 +10,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import Response
 
 logger = logging.getLogger("srtpl.api")
 
@@ -123,8 +126,38 @@ app.add_middleware(
     allow_origins=_allowed_origins or ["http://localhost:5173"],
     allow_credentials=_allow_creds,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Admin-Token", "Accept"],
+    allow_headers=["Content-Type", "Authorization", "X-Admin-Token", "Accept", "Idempotency-Key"],
+    expose_headers=["Idempotency-Replayed"],
 )
+
+# Read-only API GET endpoints eligible for short private browser/proxy caching.
+# Health, mutations, errors, and streaming/download endpoints stay no-store.
+_READ_CACHE_PREFIXES = (
+    "/api/dashboard/",
+    "/api/readings/",
+    "/api/validation/",
+    "/api/bills/analytics",
+    "/api/bills/register",
+    "/api/bills/review-queue",
+    "/api/bills/rejected-bucket",
+    "/api/bills/receipts",
+    "/api/bills/allocations",
+    "/api/bills/budgets",
+    "/api/bills/audit-log",
+    "/api/consumers",
+    "/api/reports/summary",
+    "/api/reports/merged-reconciliation",
+    "/api/reports/month-wise-clearance",
+    "/api/reports/unbilled-consumers",
+)
+
+
+def _is_cacheable_get(path: str) -> bool:
+    if path.startswith(("/api/health", "/api/juno")):
+        return False
+    if "/download-" in path:
+        return False
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in _READ_CACHE_PREFIXES)
 
 
 @app.middleware("http")
@@ -135,8 +168,123 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if request.url.path.startswith("/api/"):
-        response.headers.setdefault("Cache-Control", "no-store")
+        if (
+            request.method in ("GET", "HEAD")
+            and response.status_code < 400
+            and _is_cacheable_get(request.url.path)
+        ):
+            response.headers.setdefault("Cache-Control", "private, max-age=10, stale-while-revalidate=20")
+        else:
+            response.headers.setdefault("Cache-Control", "no-store")
     return response
+
+
+# ---------------------------------------------------------------------------
+# Idempotency-Key middleware for safe mutation retries / double-submit guard
+# ---------------------------------------------------------------------------
+_IDEMPOTENCY_TTL_SECONDS = float(os.getenv("IDEMPOTENCY_TTL_SECONDS", "600"))
+_IDEMPOTENCY_MAX_ENTRIES = max(0, int(os.getenv("IDEMPOTENCY_MAX_ENTRIES", "512")))
+_IDEMPOTENCY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_idempotency_cache: "OrderedDict[str, dict]" = OrderedDict()
+_idempotency_inflight: dict[str, "asyncio.Future"] = {}
+
+
+def _replay_idempotent_response(entry: dict) -> Response:
+    headers = dict(entry["headers"])
+    headers["idempotency-replayed"] = "true"
+    return Response(
+        content=entry["body"],
+        status_code=entry["status_code"],
+        headers=headers,
+        media_type=entry.get("media_type"),
+    )
+
+
+def _purge_expired_idempotency(now: float) -> None:
+    while _idempotency_cache:
+        oldest_key = next(iter(_idempotency_cache))
+        if _idempotency_cache[oldest_key]["expires_at"] > now:
+            break
+        _idempotency_cache.pop(oldest_key, None)
+
+
+@app.middleware("http")
+async def idempotency_middleware(request: Request, call_next):
+    method = request.method.upper()
+    raw_key = request.headers.get("idempotency-key", "")
+    idem_key = raw_key.strip()[:200]
+    if method not in _IDEMPOTENCY_METHODS or not idem_key:
+        return await call_next(request)
+
+    full_key = f"{method}:{request.url.path}:{idem_key}"
+    now = time.time()
+    _purge_expired_idempotency(now)
+
+    cached = _idempotency_cache.get(full_key)
+    if cached:
+        _idempotency_cache.move_to_end(full_key)
+        return _replay_idempotent_response(cached)
+
+    pending = _idempotency_inflight.get(full_key)
+    if pending is not None:
+        try:
+            await asyncio.wait_for(asyncio.shield(pending), timeout=30.0)
+        except Exception:
+            pass
+        cached = _idempotency_cache.get(full_key)
+        if cached:
+            _idempotency_cache.move_to_end(full_key)
+            return _replay_idempotent_response(cached)
+
+    try:
+        loop = asyncio.get_running_loop()
+        own_future = loop.create_future()
+        _idempotency_inflight[full_key] = own_future
+    except Exception:
+        own_future = None
+
+    try:
+        response = await call_next(request)
+        content_type = response.headers.get("content-type", "")
+        if (
+            own_future is None
+            or response.status_code < 200
+            or response.status_code >= 300
+            or not content_type.startswith("application/json")
+            or _IDEMPOTENCY_MAX_ENTRIES <= 0
+        ):
+            return response
+
+        body = b""
+        async for chunk in response.body_iterator:
+            body += chunk
+
+        stored_headers = {
+            k: v for k, v in response.headers.items() if k.lower() not in ("content-length",)
+        }
+        replayed = Response(
+            content=body,
+            status_code=response.status_code,
+            headers=stored_headers,
+            media_type=response.media_type,
+            background=response.background,
+        )
+        _idempotency_cache[full_key] = {
+            "status_code": response.status_code,
+            "body": body,
+            "headers": stored_headers,
+            "media_type": response.media_type,
+            "expires_at": time.time() + _IDEMPOTENCY_TTL_SECONDS,
+        }
+        _idempotency_cache.move_to_end(full_key)
+        while len(_idempotency_cache) > _IDEMPOTENCY_MAX_ENTRIES:
+            _idempotency_cache.popitem(last=False)
+        return replayed
+    finally:
+        if own_future is not None:
+            if not own_future.done():
+                own_future.set_result(True)
+            _idempotency_inflight.pop(full_key, None)
 
 # Include all 6 module routers
 app.include_router(dashboard_router)

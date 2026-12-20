@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+import { LazyVisible } from '../components/LazyVisible';
 import {
   IndianRupee,
   Zap,
@@ -21,21 +22,20 @@ import {
   History,
   Download,
 } from 'lucide-react';
-import {
-  ResponsiveContainer,
-  ComposedChart,
-  BarChart,
-  Bar,
-  Line,
-  XAxis,
-  YAxis,
-  Tooltip,
-  Legend,
-  CartesianGrid,
-  PieChart,
-  Pie,
-  Cell,
-} from 'recharts';
+// Recharts is heavy; load chart components only when the dashboard charts render
+const AnalyticsCashflowChart = lazy(() =>
+  import('../components/AnalyticsCharts').then((m) => ({ default: m.AnalyticsCashflowChart }))
+);
+const AnalyticsChargeDonut = lazy(() =>
+  import('../components/AnalyticsCharts').then((m) => ({ default: m.AnalyticsChargeDonut }))
+);
+const AnalyticsEnergyPenaltyChart = lazy(() =>
+  import('../components/AnalyticsCharts').then((m) => ({ default: m.AnalyticsEnergyPenaltyChart }))
+);
+
+const ChartFallback = () => (
+  <div className="h-full w-full flex items-center justify-center text-xs text-slate-500">Loading chart…</div>
+);
 
 interface BillAnalyticsProps {
   onNavigateToCrud?: (tab?: 'bills' | 'receipts' | 'consumers' | 'budgets') => void;
@@ -113,15 +113,6 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
     setPaymentStatus('ALL');
   };
 
-  if (loading && !data) {
-    return (
-      <div className="p-10 rounded-3xl bg-slate-900 border border-slate-800 flex items-center justify-center gap-3 text-slate-300">
-        <RefreshCw className="w-5 h-5 animate-spin text-emerald-400" />
-        <span className="text-sm font-medium">Loading Energy Bills & Receipts Analytics from Supabase...</span>
-      </div>
-    );
-  }
-
   const kpis = data?.kpis || {};
   const availableMonths: string[] = data?.filters?.available_months || [];
   const monthlyTrend: any[] = data?.monthly_trend || [];
@@ -137,129 +128,150 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
 
   const totalChargeSum = chargeBreakdown.reduce((acc, c) => acc + (c.value || 0), 0) || 1;
 
-  return (
-    <div className="space-y-6">
-      {/* Header Banner */}
-      <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-r from-slate-900 via-slate-900 to-emerald-950/40 border border-slate-800 shadow-xl">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                Live Cloud Supabase PostgreSQL
-              </span>
-              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-sky-500/15 text-sky-400 border border-sky-500/30">
-                {kpis.billed_accounts || 0} / {kpis.master_accounts || 0} Master Consumers Billed
-              </span>
+  const headerBanner = (
+        <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-r from-slate-900 via-slate-900 to-emerald-950/40 border border-slate-800 shadow-xl">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                  Live Cloud Supabase PostgreSQL
+                </span>
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-sky-500/15 text-sky-400 border border-sky-500/30">
+                  {data ? `${kpis.billed_accounts || 0} / ${kpis.master_accounts || 0} Master Consumers Billed` : 'Loading live metrics...'}
+                </span>
+              </div>
+              <h2 className="text-xl sm:text-2xl font-black text-slate-100 tracking-tight mt-2">
+                ENERGY BILLS &amp; RECEIPTS ANALYTICS COMMAND
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Executive financial intelligence, tariff efficiency, prompt-rebate profit &amp; loss, receipt clearance, and risk surveillance across TP01 · TP02 · TP03.
+              </p>
             </div>
-            <h2 className="text-xl sm:text-2xl font-black text-slate-100 tracking-tight mt-2">
-              ENERGY BILLS &amp; RECEIPTS ANALYTICS COMMAND
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Executive financial intelligence, tariff efficiency, prompt-rebate profit &amp; loss, receipt clearance, and risk surveillance across TP01 · TP02 · TP03.
-            </p>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {onNavigateToCrud && (
+                <button
+                  onClick={() => onNavigateToCrud('bills')}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition shadow-lg shadow-emerald-950/30 cursor-pointer"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  Open CRUD Manager
+                </button>
+              )}
+              <button
+                onClick={() => window.open(api.downloadMergedReconciliationExcelUrl, '_blank')}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-sky-400" />
+                Export Unified Excel
+              </button>
+              <button
+                onClick={() => fetchAnalytics(true)}
+                disabled={loading}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${loading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {onNavigateToCrud && (
+          {/* Filter Bar */}
+          <div className="mt-5 pt-4 border-t border-slate-800/80 flex flex-wrap items-center gap-2.5 text-xs">
+            <div className="flex items-center gap-1.5 text-slate-400 font-semibold mr-1">
+              <Filter className="w-3.5 h-3.5 text-emerald-400" />
+              <span>SLICERS:</span>
+            </div>
+
+            <select
+              aria-label="Filter by toll plaza"
+              value={plaza}
+              onChange={(e) => setPlaza(e.target.value)}
+              className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
+            >
+              <option value="ALL">All Toll Plazas</option>
+              <option value="TP01">TP01 · Km 24+500</option>
+              <option value="TP02">TP02 · Km 68+200</option>
+              <option value="TP03">TP03 · Km 112+800</option>
+            </select>
+
+            <select
+              aria-label="Filter by feeder type"
+              value={billType}
+              onChange={(e) => setBillType(e.target.value)}
+              className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
+            >
+              <option value="ALL">All Feeders (HT + LT)</option>
+              <option value="HT">HT Substations</option>
+              <option value="LT">LT Streetlights</option>
+            </select>
+
+            <select
+              aria-label="Filter by consumer scope"
+              value={scope}
+              onChange={(e) => setScope(e.target.value)}
+              className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
+            >
+              <option value="ALL">All Scopes</option>
+              <option value="PLAZA">PLAZA</option>
+              <option value="HIGHWAY">HIGHWAY</option>
+            </select>
+
+            <select
+              aria-label="Filter by bill month"
+              value={billMonth}
+              onChange={(e) => setBillMonth(e.target.value)}
+              className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
+            >
+              <option value="ALL">All Bill Months ({availableMonths.length})</option>
+              {availableMonths.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filter by payment status"
+              value={paymentStatus}
+              onChange={(e) => setPaymentStatus(e.target.value)}
+              className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
+            >
+              <option value="ALL">All Payment Statuses</option>
+              <option value="PAID">PAID</option>
+              <option value="PARTIAL">PARTIAL</option>
+              <option value="UNPAID">UNPAID</option>
+            </select>
+
+            {(plaza !== 'ALL' || billType !== 'ALL' || billMonth !== 'ALL' || scope !== 'ALL' || paymentStatus !== 'ALL') && (
               <button
-                onClick={() => onNavigateToCrud('bills')}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition shadow-lg shadow-emerald-950/30 cursor-pointer"
+                onClick={resetFilters}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30 font-semibold transition cursor-pointer"
               >
-                <Edit3 className="w-3.5 h-3.5" />
-                Open CRUD Manager
+                <RotateCcw className="w-3 h-3" />
+                Reset
               </button>
             )}
-            <button
-              onClick={() => window.open(api.downloadMergedReconciliationExcelUrl, '_blank')}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5 text-sky-400" />
-              Export Unified Excel
-            </button>
-            <button
-              onClick={() => fetchAnalytics(true)}
-              disabled={loading}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${loading ? 'animate-spin' : ''}`} />
-              Refresh
-            </button>
           </div>
         </div>
+  );
 
-        {/* Filter Bar */}
-        <div className="mt-5 pt-4 border-t border-slate-800/80 flex flex-wrap items-center gap-2.5 text-xs">
-          <div className="flex items-center gap-1.5 text-slate-400 font-semibold mr-1">
-            <Filter className="w-3.5 h-3.5 text-emerald-400" />
-            <span>SLICERS:</span>
-          </div>
 
-          <select
-            value={plaza}
-            onChange={(e) => setPlaza(e.target.value)}
-            className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
-          >
-            <option value="ALL">All Toll Plazas</option>
-            <option value="TP01">TP01 · Km 24+500</option>
-            <option value="TP02">TP02 · Km 68+200</option>
-            <option value="TP03">TP03 · Km 112+800</option>
-          </select>
-
-          <select
-            value={billType}
-            onChange={(e) => setBillType(e.target.value)}
-            className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
-          >
-            <option value="ALL">All Feeders (HT + LT)</option>
-            <option value="HT">HT Substations</option>
-            <option value="LT">LT Streetlights</option>
-          </select>
-
-          <select
-            value={scope}
-            onChange={(e) => setScope(e.target.value)}
-            className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
-          >
-            <option value="ALL">All Scopes</option>
-            <option value="PLAZA">PLAZA</option>
-            <option value="HIGHWAY">HIGHWAY</option>
-          </select>
-
-          <select
-            value={billMonth}
-            onChange={(e) => setBillMonth(e.target.value)}
-            className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
-          >
-            <option value="ALL">All Bill Months ({availableMonths.length})</option>
-            {availableMonths.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={paymentStatus}
-            onChange={(e) => setPaymentStatus(e.target.value)}
-            className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-slate-200 font-medium outline-none cursor-pointer"
-          >
-            <option value="ALL">All Payment Statuses</option>
-            <option value="PAID">PAID</option>
-            <option value="PARTIAL">PARTIAL</option>
-            <option value="UNPAID">UNPAID</option>
-          </select>
-
-          {(plaza !== 'ALL' || billType !== 'ALL' || billMonth !== 'ALL' || scope !== 'ALL' || paymentStatus !== 'ALL') && (
-            <button
-              onClick={resetFilters}
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30 font-semibold transition cursor-pointer"
-            >
-              <RotateCcw className="w-3 h-3" />
-              Reset
-            </button>
-          )}
+  if (loading && !data) {
+    return (
+      <div className="space-y-6">
+        {headerBanner}
+        <div className="p-10 rounded-3xl bg-slate-900 border border-slate-800 flex items-center justify-center gap-3 text-slate-300">
+          <RefreshCw className="w-5 h-5 animate-spin text-emerald-400" />
+          <span className="text-sm font-medium">Loading Energy Bills & Receipts Analytics from Supabase...</span>
         </div>
       </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {headerBanner}
 
       {error && (
         <div className="p-4 rounded-2xl bg-rose-950/40 border border-rose-500/40 text-rose-300 text-xs flex items-center gap-2">
@@ -424,21 +436,11 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
                 No monthly bill or receipt records match the current filters.
               </div>
             ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={monthlyTrend}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                  <XAxis dataKey="month" stroke="#64748b" fontSize={11} />
-                  <YAxis stroke="#64748b" fontSize={11} tickFormatter={(v) => `₹${(v / 100000).toFixed(1)}L`} />
-                  <Tooltip
-                    formatter={(value: any) => fmtMoney(Number(value))}
-                    contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '12px', fontSize: '12px' }}
-                  />
-                  <Legend wrapperStyle={{ fontSize: '11px', paddingTop: '10px' }} />
-                  <Bar dataKey="total_payable" name="Total Billed (₹)" fill="#10b981" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="paid_amount" name="Bill-Matched Paid (₹)" fill="#38bdf8" radius={[4, 4, 0, 0]} />
-                  <Line type="monotone" dataKey="receipts_collected" name="Bank Receipts Total (₹)" stroke="#f59e0b" strokeWidth={2.5} dot={{ r: 3 }} />
-                </ComposedChart>
-              </ResponsiveContainer>
+              <LazyVisible>
+                <Suspense fallback={<ChartFallback />}>
+                  <AnalyticsCashflowChart data={monthlyTrend} />
+                </Suspense>
+              </LazyVisible>
             )}
           </div>
         </div>
@@ -456,28 +458,11 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
               {chargeBreakdown.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-xs text-slate-500">No charge breakdown available</div>
               ) : (
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie
-                      data={chargeBreakdown}
-                      dataKey="value"
-                      nameKey="name"
-                      cx="50%"
-                      cy="50%"
-                      innerRadius={42}
-                      outerRadius={68}
-                      paddingAngle={3}
-                    >
-                      {chargeBreakdown.map((entry, idx) => (
-                        <Cell key={idx} fill={entry.color} />
-                      ))}
-                    </Pie>
-                    <Tooltip
-                      formatter={(value: any) => fmtMoneyDec(Number(value))}
-                      contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '10px', fontSize: '11px' }}
-                    />
-                  </PieChart>
-                </ResponsiveContainer>
+                <LazyVisible>
+                  <Suspense fallback={<ChartFallback />}>
+                    <AnalyticsChargeDonut data={chargeBreakdown} />
+                  </Suspense>
+                </LazyVisible>
               )}
             </div>
           </div>
@@ -492,7 +477,7 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
                     <span className="text-slate-300">{c.name}</span>
                   </div>
                   <div className="font-mono text-slate-200">
-                    {fmtMoney(c.value)} <span className="text-[10px] text-slate-500">({pct}%)</span>
+                    {fmtMoney(c.value)} <span className="text-[10px] text-slate-400">({pct}%)</span>
                   </div>
                 </div>
               );
@@ -528,7 +513,7 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
                 </div>
 
                 <div>
-                  <div className="text-[10px] uppercase text-slate-500 font-semibold">Total Billed</div>
+                  <div className="text-[10px] uppercase text-slate-400 font-semibold">Total Billed</div>
                   <div className="text-xl font-black text-slate-100">{fmtMoney(p.total_payable)}</div>
                   <div className="text-[11px] text-teal-400 font-mono mt-0.5">
                     {(p.billed_kwh || 0).toLocaleString('en-IN')} kWh · ₹{(p.unit_cost || 0).toFixed(2)}/kWh
@@ -605,7 +590,7 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
                   <div key={pm.mode} className="flex items-center justify-between text-xs p-2.5 rounded-xl bg-slate-800/50 border border-slate-800">
                     <div>
                       <span className="font-bold text-slate-200">{pm.mode}</span>
-                      <span className="text-[10px] text-slate-500 ml-2">({pm.count} txns)</span>
+                      <span className="text-[10px] text-slate-400 ml-2">({pm.count} txns)</span>
                     </div>
                     <span className="font-mono font-bold text-emerald-400">{fmtMoney(pm.amount)}</span>
                   </div>
@@ -629,21 +614,11 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
         </div>
         <div className="h-60">
           {monthlyTrend.length > 0 && (
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={monthlyTrend}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                <XAxis dataKey="month" stroke="#64748b" fontSize={11} />
-                <YAxis yAxisId="left" stroke="#14b8a6" fontSize={11} />
-                <YAxis yAxisId="right" orientation="right" stroke="#f43f5e" fontSize={11} />
-                <Tooltip
-                  contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '12px', fontSize: '12px' }}
-                />
-                <Legend wrapperStyle={{ fontSize: '11px' }} />
-                <Bar yAxisId="left" dataKey="billed_kwh" name="Billed Energy (kWh)" fill="#14b8a6" radius={[4, 4, 0, 0]} />
-                <Bar yAxisId="right" dataKey="rebate_loss" name="Rebate Forfeited (₹)" fill="#f43f5e" radius={[4, 4, 0, 0]} />
-                <Bar yAxisId="right" dataKey="dps_rs" name="DPS Penalty (₹)" fill="#f59e0b" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+            <LazyVisible>
+              <Suspense fallback={<ChartFallback />}>
+                <AnalyticsEnergyPenaltyChart data={monthlyTrend} />
+              </Suspense>
+            </LazyVisible>
           )}
         </div>
       </div>
@@ -724,6 +699,7 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
                   <th className="px-4 py-3">Bill #</th>
                   <th className="px-4 py-3">Consumer A/C</th>
                   <th className="px-4 py-3">Month / Plaza</th>
+                  <th className="px-4 py-3">Bill Issue Date</th>
                   <th className="px-4 py-3 text-right">Billed (₹)</th>
                   <th className="px-4 py-3 text-right">Rebate Loss</th>
                   <th className="px-4 py-3 text-right">DPS Penalty</th>
@@ -744,6 +720,7 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
                     <td className="px-4 py-3 font-mono font-bold text-slate-200">{r.bill_number}</td>
                     <td className="px-4 py-3 font-mono text-slate-300">{r.consumer_account_no}</td>
                     <td className="px-4 py-3 font-mono text-slate-400">{r.bill_month} · {r.toll_plaza_id}</td>
+                    <td className="px-4 py-3 font-mono text-slate-300">{r.bill_issue_date || '—'}</td>
                     <td className="px-4 py-3 text-right font-mono text-slate-200">{fmtMoney(r.total_amount_payable)}</td>
                     <td className="px-4 py-3 text-right font-mono text-rose-400">{fmtMoneyDec(r.rebate_loss)}</td>
                     <td className="px-4 py-3 text-right font-mono text-amber-400">{fmtMoneyDec(r.dps_rs)}</td>

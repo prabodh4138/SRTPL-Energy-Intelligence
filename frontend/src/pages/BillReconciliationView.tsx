@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 import { api } from '../api';
 
@@ -135,17 +135,117 @@ export const BillReconciliationView: React.FC = () => {
 
 
 
-  // Load appropriate data when tab changes
+  type TabDataKey = 'register' | 'review' | 'receipts' | 'merged' | 'clearance' | 'consumers';
+  const loadedRef = useRef<Set<string>>(new Set());
+  const inFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const idlePrefetchRef = useRef<number | null>(null);
+
+  const fetchResource = async (key: TabDataKey, force = false): Promise<void> => {
+    if (!force && loadedRef.current.has(key)) return;
+    const existing = inFlightRef.current.get(key);
+    if (existing) {
+      if (!force) return existing;
+      await existing.catch(() => undefined);
+    }
+
+    const task = (async () => {
+      try {
+        if (key === 'register') {
+          const res = await api.getOfficialRegister().catch(() => ({ bills: [] }));
+          setOfficialBills(res.bills || []);
+        } else if (key === 'review') {
+          const res = await api.getReviewQueue().catch(() => ({ items: [] }));
+          setReviewQueue(res.items || []);
+        } else if (key === 'receipts') {
+          const res = await api.getReceipts().catch(() => ({ receipts: [] }));
+          setReceipts(res.receipts || []);
+        } else if (key === 'merged') {
+          const res = await api.getMergedReconciliation().catch(() => ({ records: [] }));
+          setMergedRecon(res.records || []);
+        } else if (key === 'clearance') {
+          const res = await api.getMonthWiseClearance().catch(() => ({ summary: [] }));
+          setMonthWiseSummary(res.summary || []);
+        } else if (key === 'consumers') {
+          const res = await api.getConsumers().catch(() => ({ consumers: [] }));
+          setConsumers(res.consumers || []);
+        }
+        loadedRef.current.add(key);
+      } finally {
+        inFlightRef.current.delete(key);
+      }
+    })();
+    inFlightRef.current.set(key, task);
+    return task;
+  };
+
+  const prefetchRemainingTabs = () => {
+    if (typeof window === 'undefined') return;
+    if (idlePrefetchRef.current !== null) {
+      window.clearTimeout(idlePrefetchRef.current);
+      idlePrefetchRef.current = null;
+    }
+    const run = () => {
+      idlePrefetchRef.current = null;
+      (['register', 'review', 'receipts', 'merged', 'clearance'] as TabDataKey[]).forEach((k) => {
+        void fetchResource(k);
+      });
+    };
+    const ric = (window as any).requestIdleCallback;
+    if (typeof ric === 'function') {
+      ric(run, { timeout: 1200 });
+    } else {
+      idlePrefetchRef.current = window.setTimeout(run, 250);
+    }
+  };
+
+  // Load only the active tab immediately, reuse previously loaded data, and idle-prefetch remaining tabs for badges/exports.
+  const loadTabData = async (force = false) => {
+    if (force) {
+      loadedRef.current.clear();
+    }
+    const activeKey: TabDataKey | null =
+      activeSubtab === 'review' ? 'review'
+      : activeSubtab === 'register' ? 'register'
+      : activeSubtab === 'receipts' ? 'receipts'
+      : activeSubtab === 'merged' ? 'merged'
+      : activeSubtab === 'consumers' ? 'consumers'
+      : null;
+    const required: TabDataKey[] = activeKey ? [activeKey] : [];
+    if (activeSubtab === 'monthwise') required.push('clearance', 'merged');
+
+    if (force) {
+      setLoadingData(true);
+      try {
+        const allKeys = Array.from(new Set<TabDataKey>([
+          ...required,
+          'register', 'review', 'receipts', 'merged', 'clearance',
+        ]));
+        await Promise.all(allKeys.map((key) => fetchResource(key, true)));
+      } finally {
+        setLoadingData(false);
+      }
+      return;
+    }
+
+    if (required.length > 0) setLoadingData(true);
+    try {
+      await Promise.all(required.map((key) => fetchResource(key, false)));
+      prefetchRemainingTabs();
+    } finally {
+      if (required.length > 0) setLoadingData(false);
+    }
+  };
 
   useEffect(() => {
-
     loadTabData();
-
+    return () => {
+      if (idlePrefetchRef.current !== null) {
+        window.clearTimeout(idlePrefetchRef.current);
+        idlePrefetchRef.current = null;
+      }
+    };
   }, [activeSubtab]);
 
-
-
-  
   const loadUnbilledForMonth = async (month: string) => {
     if (!month || month === 'ALL') return;
     try {
@@ -155,60 +255,6 @@ export const BillReconciliationView: React.FC = () => {
       console.error(e);
     }
   };
-
-  const loadTabData = async () => {
-
-    setLoadingData(true);
-
-    try {
-
-      // Eagerly load official bills, review queue, and receipts so tab badges and export work immediately
-
-      const [regRes, revRes, rcpRes, mrgRes, clrRes] = await Promise.all([
-
-        api.getOfficialRegister().catch(() => ({ bills: [] })),
-
-        api.getReviewQueue().catch(() => ({ items: [] })),
-
-        api.getReceipts().catch(() => ({ receipts: [] })),
-
-        api.getMergedReconciliation().catch(() => ({ records: [] })),
-
-        api.getMonthWiseClearance().catch(() => ({ summary: [] })),
-      ]);
-
-      setOfficialBills(regRes.bills || []);
-
-      setReviewQueue(revRes.items || []);
-
-      setReceipts(rcpRes.receipts || []);
-
-      setMergedRecon(mrgRes.records || []);
-      setMonthWiseSummary(clrRes.summary || []);
-
-
-
-      if (activeSubtab === 'consumers') {
-
-        const cRes = await api.getConsumers().catch(() => ({ consumers: [] }));
-
-        setConsumers(cRes.consumers || []);
-
-      }
-
-    } catch (e) {
-
-      console.error(e);
-
-    } finally {
-
-      setLoadingData(false);
-
-    }
-
-  };
-
-
 
   const handleExportCandidates = async (format: 'xlsx' | 'csv') => {
 
@@ -446,7 +492,7 @@ export const BillReconciliationView: React.FC = () => {
 
       setSelectedFiles(null);
 
-      await loadTabData();
+      await loadTabData(true);
 
     } catch (err: any) {
 
@@ -472,7 +518,7 @@ export const BillReconciliationView: React.FC = () => {
 
       await api.postReviewCandidate(cid);
 
-      loadTabData();
+      loadTabData(true);
 
     } catch (e: any) {
 
@@ -492,7 +538,7 @@ export const BillReconciliationView: React.FC = () => {
 
       await api.deleteReviewCandidate(cid);
 
-      loadTabData();
+      loadTabData(true);
 
     } catch (e: any) {
 
@@ -514,7 +560,7 @@ export const BillReconciliationView: React.FC = () => {
 
       await api.voidBill(bNo, reason);
 
-      loadTabData();
+      loadTabData(true);
 
     } catch (e: any) {
 
@@ -1812,6 +1858,8 @@ export const BillReconciliationView: React.FC = () => {
 
                   <th className="px-6 py-3">Month</th>
 
+                  <th className="px-6 py-3">Bill Issue Date</th>
+
                   <th className="px-6 py-3">Total Payable</th>
 
                   <th className="px-6 py-3">Paid Amount</th>
@@ -1841,6 +1889,8 @@ export const BillReconciliationView: React.FC = () => {
                     <td className="px-6 py-3 font-sans font-semibold text-slate-300">{bill.bill_type || 'LT'}</td>
 
                     <td className="px-6 py-3 text-slate-400">{bill.bill_month}</td>
+
+                    <td className="px-6 py-3 text-slate-300">{bill.bill_issue_date || '—'}</td>
 
                     <td className="px-6 py-3 text-slate-100 font-bold">{formatMoney(bill.total_amount_payable)}</td>
 
@@ -1882,7 +1932,7 @@ export const BillReconciliationView: React.FC = () => {
 
                   <tr>
 
-                    <td colSpan={10} className="px-6 py-8 text-center text-xs text-slate-500 font-sans">
+                    <td colSpan={11} className="px-6 py-8 text-center text-xs text-slate-500 font-sans">
 
                       Official register is currently empty. Upload bills to begin verification and posting.
 
@@ -2188,6 +2238,8 @@ export const BillReconciliationView: React.FC = () => {
 
                       <th className="px-4 py-3 text-right">Billed Amount</th>
 
+                      <th className="px-4 py-3">Bill Issue Date</th>
+
                       <th className="px-4 py-3">Rebate Date</th>
 
                       <th className="px-4 py-3">Payment Date</th>
@@ -2229,6 +2281,8 @@ export const BillReconciliationView: React.FC = () => {
                         <td className="px-4 py-3 text-slate-400">{m.toll_plaza_id || '—'}</td>
 
                         <td className="px-4 py-3 text-right font-bold text-slate-200">{formatMoney(m.total_amount_payable)}</td>
+
+                        <td className="px-4 py-3 text-slate-300">{m.bill_issue_date || '—'}</td>
 
                         <td className="px-4 py-3 text-slate-300">{m.rebate_date || '—'}</td>
 
@@ -2300,7 +2354,7 @@ export const BillReconciliationView: React.FC = () => {
 
                       <tr>
 
-                        <td colSpan={16} className="px-6 py-8 text-center text-xs text-slate-500 font-sans">
+                        <td colSpan={17} className="px-6 py-8 text-center text-xs text-slate-500 font-sans">
 
                           No merged reconciliation records found. Upload bills and receipts to automatically correlate data.
 

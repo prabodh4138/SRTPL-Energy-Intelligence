@@ -113,6 +113,55 @@ def _clean_records(df: pd.DataFrame | list[dict[str, Any]], limit: int | None = 
     return cleaned
 
 
+def _norm_filter(value: Any) -> str:
+    """Normalize a slicer value so blank / 'all' / extra spaces behave as ALL."""
+    s = str(value or "").strip()
+    return "ALL" if not s or s.upper() == "ALL" else s
+
+
+def _month_filter_key(raw: Any) -> tuple[int, int] | None:
+    """Return a comparable (year, month) pair for any supported month format."""
+    y, m, _ = month_sort_key(raw)
+    if y < 9000 and 1 <= m <= 12:
+        return (y, m)
+    s = str(raw or "").strip()
+    m_iso = re.match(r"^(\d{4})[-/](\d{1,2})[-/]\d{1,2}", s)
+    if m_iso:
+        yy, mm = int(m_iso.group(1)), int(m_iso.group(2))
+        if 1 <= mm <= 12:
+            return (yy, mm)
+    m_dmy = re.match(r"^\d{1,2}[-/](\d{1,2})[-/](\d{4})", s)
+    if m_dmy:
+        mm, yy = int(m_dmy.group(1)), int(m_dmy.group(2))
+        if 1 <= mm <= 12:
+            return (yy, mm)
+    return None
+
+
+def _matches_bill_month(value: Any, target: str) -> bool:
+    a = str(value or "").strip()
+    b = str(target or "").strip()
+    if not b or b.upper() == "ALL":
+        return True
+    if a.upper() == b.upper():
+        return True
+    ka = _month_filter_key(a)
+    kb = _month_filter_key(b)
+    return ka is not None and ka == kb
+
+
+def _text_or_dash(value: Any) -> str:
+    if value is None:
+        return "—"
+    try:
+        if pd.isna(value):
+            return "—"
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return text if text and text.lower() not in ("nan", "none", "nat") else "—"
+
+
 def _filter_df(
     df: pd.DataFrame,
     toll_plaza: str = "ALL",
@@ -121,21 +170,104 @@ def _filter_df(
     consumer_scope: str = "ALL",
     payment_status: str = "ALL",
 ) -> pd.DataFrame:
-    if df.empty:
-        return df
+    if df is None or df.empty:
+        return df if df is not None else pd.DataFrame()
+
+    toll_plaza = _norm_filter(toll_plaza)
+    bill_type = _norm_filter(bill_type)
+    bill_month = _norm_filter(bill_month)
+    consumer_scope = _norm_filter(consumer_scope)
+    payment_status = _norm_filter(payment_status)
 
     out = df.copy()
     if toll_plaza != "ALL" and "toll_plaza_id" in out.columns:
-        out = out[out["toll_plaza_id"].astype(str).str.upper() == toll_plaza.upper()]
+        col = out["toll_plaza_id"].astype(str).str.strip().str.upper()
+        out = out[col == toll_plaza.upper()]
     if bill_type != "ALL" and "bill_type" in out.columns:
-        out = out[out["bill_type"].astype(str).str.upper() == bill_type.upper()]
+        col = out["bill_type"].astype(str).str.strip().str.upper()
+        out = out[col == bill_type.upper()]
     if bill_month != "ALL" and "bill_month" in out.columns:
-        out = out[out["bill_month"].astype(str).str.strip() == bill_month.strip()]
+        mask = out["bill_month"].apply(lambda v: _matches_bill_month(v, bill_month))
+        out = out[mask]
     if consumer_scope != "ALL" and "consumer_scope" in out.columns:
-        out = out[out["consumer_scope"].astype(str).str.upper() == consumer_scope.upper()]
+        col = out["consumer_scope"].astype(str).str.strip().str.upper()
+        out = out[col == consumer_scope.upper()]
     if payment_status != "ALL" and "payment_status" in out.columns:
-        out = out[out["payment_status"].astype(str).str.upper() == payment_status.upper()]
+        col = out["payment_status"].astype(str).str.strip().str.upper()
+        out = out[col == payment_status.upper()]
     return out
+
+
+def _attach_consumer_dims(df: pd.DataFrame, lookup: dict[str, dict[str, str]]) -> pd.DataFrame:
+    """Attach toll_plaza_id / bill_type / consumer_scope from the consumer master for rows lacking them."""
+    if df is None or df.empty or not lookup:
+        return df
+    out = df.copy()
+    ac_col = next((c for c in ("consumer_account_no", "consumer_no", "account_no") if c in out.columns), None)
+    if not ac_col:
+        return out
+    acs = out[ac_col].astype(str).str.strip()
+    for dim in ("toll_plaza_id", "bill_type", "consumer_scope"):
+        mapped = acs.map(lambda a: lookup.get(a, {}).get(dim, ""))
+        if dim in out.columns:
+            existing = out[dim].astype(str).str.strip()
+            out[dim] = [
+                e if e and e.lower() not in ("none", "nan", "—", "-") else mapped.iloc[i]
+                for i, e in enumerate(existing)
+            ]
+        else:
+            out[dim] = mapped
+    return out
+
+
+def _filter_audit_events(
+    audit_df: pd.DataFrame,
+    active_bills: pd.DataFrame,
+    filtered_receipts: pd.DataFrame,
+    toll_plaza: str,
+    bill_type: str,
+    bill_month: str,
+    consumer_scope: str,
+    payment_status: str,
+) -> pd.DataFrame:
+    """Keep audit events tied to the filtered bills/receipts (or mentioning the active slicers)."""
+    if audit_df is None or audit_df.empty:
+        return audit_df if audit_df is not None else pd.DataFrame()
+    if not any(_norm_filter(v) != "ALL" for v in (toll_plaza, bill_type, bill_month, consumer_scope, payment_status)):
+        return audit_df
+
+    ids: set[str] = set()
+    for frame, col in ((active_bills, "bill_number"), (filtered_receipts, "receipt_no")):
+        if frame is not None and not frame.empty and col in frame.columns:
+            ids.update(
+                str(v).strip()
+                for v in frame[col].dropna().tolist()
+                if str(v).strip() and str(v).strip() not in ("—", "-", "nan", "None")
+            )
+
+    mask = pd.Series(False, index=audit_df.index)
+    if ids and "entity_id" in audit_df.columns:
+        mask = mask | audit_df["entity_id"].astype(str).str.strip().isin(ids)
+
+    if "details" in audit_df.columns:
+        details = audit_df["details"].astype(str)
+        tokens: list[str] = []
+        for value in (toll_plaza, bill_type, consumer_scope, payment_status):
+            norm = _norm_filter(value)
+            if norm != "ALL":
+                tokens.append(norm)
+        bm = _norm_filter(bill_month)
+        if bm != "ALL":
+            tokens.append(bm)
+            key = _month_filter_key(bm)
+            if key:
+                y, m = key
+                tokens.extend([f"{m:02d}/{y}", f"{y}/{m:02d}", f"{y}-{m:02d}"])
+        for tok in tokens:
+            if tok and tok != "ALL":
+                mask = mask | details.str.contains(re.escape(tok), case=False, na=False)
+
+    return audit_df[mask]
 
 
 def compute_comprehensive_bill_analytics(
@@ -149,6 +281,13 @@ def compute_comprehensive_bill_analytics(
     """Build complete analytics payload across all Energy Bill and Payment Receipt datasets."""
     if refresh:
         invalidate_db_caches()
+
+    # Normalize slicer inputs once (case/whitespace tolerant, blank => ALL)
+    toll_plaza = _norm_filter(toll_plaza)
+    bill_type = _norm_filter(bill_type)
+    bill_month = _norm_filter(bill_month)
+    consumer_scope = _norm_filter(consumer_scope)
+    payment_status = _norm_filter(payment_status)
 
     # Fetch the 8 independent base datasets in parallel once (eliminating duplicate DB calls)
     with ThreadPoolExecutor(max_workers=8) as executor:
@@ -170,11 +309,9 @@ def compute_comprehensive_bill_analytics(
         rebate_df = f_rebate.result()
         audit_df = f_audit.result()
 
-    # Derive merged reconciliation, receipt reconciliation, and month-wise clearance reusing cached base datasets
+    # Derive merged reconciliation and receipt reconciliation, reusing cached base datasets
     merged_df = get_merged_bill_receipt_reconciliation()
     receipts_df = get_receipt_reconciliation(receipts_df=receipts_raw)
-    monthwise_list = get_month_wise_bill_clearance_summary()
-    monthwise_df = pd.DataFrame(monthwise_list) if isinstance(monthwise_list, list) else monthwise_list
 
     # Enrich official bill rows with receipt-matched payment & rebate evaluations (single-pass lookup)
     if not bills_all.empty and not merged_df.empty and "bill_number" in merged_df.columns:
@@ -253,7 +390,34 @@ def compute_comprehensive_bill_analytics(
         if consumer_scope != "ALL":
             filtered_receipts = filtered_receipts[filtered_receipts["consumer_scope"] == consumer_scope.upper()]
         if bill_month != "ALL" and "bill_month" in filtered_receipts.columns:
-            filtered_receipts = filtered_receipts[filtered_receipts["bill_month"].astype(str).str.strip() == bill_month.strip()]
+            rmask = filtered_receipts["bill_month"].apply(lambda v: _matches_bill_month(v, bill_month))
+            filtered_receipts = filtered_receipts[rmask]
+
+    filters_active = any(v != "ALL" for v in (toll_plaza, bill_type, bill_month, consumer_scope, payment_status))
+
+    # Dependent slices follow the active filters (held/rejected, budgets, rebates, clearance, audit)
+    filtered_review = _filter_df(
+        _attach_consumer_dims(review_df, c_lookup),
+        toll_plaza, bill_type, bill_month, consumer_scope, payment_status,
+    )
+    filtered_rejected = _filter_df(
+        _attach_consumer_dims(rejected_df, c_lookup),
+        toll_plaza, bill_type, bill_month, consumer_scope, payment_status,
+    )
+    filtered_budget_df = _filter_df(budget_df, toll_plaza, bill_type, bill_month, consumer_scope, payment_status)
+    filtered_rebate_df = _filter_df(rebate_df, toll_plaza, bill_type, bill_month, consumer_scope, payment_status)
+
+    if filters_active:
+        filtered_merged_for_clearance = _filter_df(
+            merged_df, toll_plaza, bill_type, bill_month, consumer_scope, payment_status
+        )
+        monthwise_list = get_month_wise_bill_clearance_summary(
+            merged_df=filtered_merged_for_clearance,
+            consumers_df=filtered_consumers,
+        )
+    else:
+        monthwise_list = get_month_wise_bill_clearance_summary()
+    monthwise_df = pd.DataFrame(monthwise_list) if isinstance(monthwise_list, list) else monthwise_list
 
     # 1. Core Financial & Energy KPIs
     total_bills = len(active_bills)
@@ -496,6 +660,8 @@ def compute_comprehensive_bill_analytics(
                     "consumer_account_no": str(r_dict.get("consumer_account_no") or ""),
                     "toll_plaza_id": str(r_dict.get("toll_plaza_id") or "—"),
                     "bill_month": str(r_dict.get("bill_month") or "—"),
+                    "bill_issue_date": _text_or_dash(r_dict.get("bill_issue_date") or r_dict.get("Bill Issue Date")),
+                    "due_date": _text_or_dash(r_dict.get("due_date") or r_dict.get("Due Date")),
                     "bill_type": str(r_dict.get("bill_type") or "LT"),
                     "total_amount_payable": round(_clean_kpi_num(r_dict.get("total_amount_payable"), 0.0), 2),
                     "outstanding_balance": round(out, 2),
@@ -505,6 +671,11 @@ def compute_comprehensive_bill_analytics(
                     "severity": "HIGH" if ("MISMATCH" in ver or loss > 500 or dps > 100 or out > 50000) else "MEDIUM",
                 })
         risk_bills.sort(key=lambda x: (x["rebate_loss"] + x["dps_rs"] + x["outstanding_balance"]), reverse=True)
+
+    filtered_audit_df = _filter_audit_events(
+        audit_df, active_bills, filtered_receipts,
+        toll_plaza, bill_type, bill_month, consumer_scope, payment_status,
+    )
 
     return {
         "status": "SUCCESS",
@@ -520,8 +691,8 @@ def compute_comprehensive_bill_analytics(
         "kpis": {
             "total_bills": total_bills,
             "voided_bills": voided_count,
-            "held_for_review": len(review_df) if not review_df.empty else 0,
-            "rejected_count": len(rejected_df) if not rejected_df.empty else 0,
+            "held_for_review": len(filtered_review) if not filtered_review.empty else 0,
+            "rejected_count": len(filtered_rejected) if not filtered_rejected.empty else 0,
             "mismatch_bills": mismatch_bills,
             "provisional_bills": provisional_bills,
             "master_accounts": master_accounts_count,
@@ -556,8 +727,8 @@ def compute_comprehensive_bill_analytics(
         "payment_modes": payment_modes,
         "top_consumers": top_consumers[:20],
         "risk_watchlist": risk_bills[:30],
-        "budget_vs_actual": _clean_records(budget_df),
-        "rebate_performance": _clean_records(rebate_df),
+        "budget_vs_actual": _clean_records(filtered_budget_df),
+        "rebate_performance": _clean_records(filtered_rebate_df),
         "month_wise_clearance": _clean_records(monthwise_df),
-        "recent_audit_events": _clean_records(audit_df, limit=20),
+        "recent_audit_events": _clean_records(filtered_audit_df, limit=20),
     }
