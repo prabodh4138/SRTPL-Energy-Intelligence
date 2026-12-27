@@ -87,11 +87,26 @@ const createIdempotencyKey = (): string => {
 
 const isRetryableStatus = (status: number): boolean => status >= 500 || status === 429 || status === 408;
 
+const formatErrorPayload = (body: any): string | null => {
+  if (!body) return null;
+  if (typeof body.detail === 'string') return body.detail;
+  if (Array.isArray(body.detail) && body.detail.length > 0) {
+    return body.detail
+      .map((d: any) => {
+        const loc = Array.isArray(d?.loc) ? d.loc.slice(1).join('.') : '';
+        const msg = d?.msg || JSON.stringify(d);
+        return loc ? `${loc}: ${msg}` : String(msg);
+      })
+      .join('; ');
+  }
+  if (typeof body.message === 'string') return body.message;
+  return null;
+};
+
 const extractErrorDetail = async (res: Response): Promise<string | null> => {
   try {
     const body = await res.json();
-    if (body && typeof body.detail === 'string') return body.detail;
-    if (body && typeof body.message === 'string') return body.message;
+    return formatErrorPayload(body);
   } catch {
     // Response body is not JSON
   }
@@ -201,7 +216,8 @@ const mutateJson = async <T = any>(
       });
       const payload = (await res.json().catch(() => ({}))) as any;
       if (!res.ok) {
-        const err = new Error(payload?.detail || `Request failed (HTTP ${res.status})`) as Error & {
+        const errMsg = formatErrorPayload(payload) || `Request failed (HTTP ${res.status})`;
+        const err = new Error(errMsg) as Error & {
           status?: number;
           retryable?: boolean;
         };
@@ -230,7 +246,9 @@ const buildUrl = (path: string, params?: Record<string, string | number | boolea
   if (!params) return base;
   const search = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
-    search.set(key, String(value ?? ''));
+    if (value !== undefined && value !== null) {
+      search.set(key, String(value));
+    }
   });
   const qs = search.toString();
   return qs ? `${base}?${qs}` : base;
@@ -571,10 +589,10 @@ export const api = {
     include_partial?: boolean;
   }): Promise<Consumer60AuditResponse> => {
     const url = buildUrl('/reports/consumer-60-audit', {
-      bill_month: filters?.bill_month && filters.bill_month !== 'ALL' ? filters.bill_month : undefined,
-      toll_plaza: filters?.toll_plaza && filters.toll_plaza !== 'ALL' ? filters.toll_plaza : undefined,
-      bill_type: filters?.bill_type && filters.bill_type !== 'ALL' ? filters.bill_type : undefined,
-      include_partial: filters?.include_partial ? true : undefined,
+      bill_month: filters?.bill_month || 'ALL',
+      toll_plaza: filters?.toll_plaza || 'ALL',
+      bill_type: filters?.bill_type || 'ALL',
+      include_partial: Boolean(filters?.include_partial),
     });
     return fetchGetJson(url);
   },

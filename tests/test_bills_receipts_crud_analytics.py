@@ -712,6 +712,9 @@ def test_consumer_60_audit_report_criteria_and_excel_mocked():
 
         r_audit = client.get("/api/reports/consumer-60-audit?bill_month=10/2026")
         assert r_audit.status_code == 200
+        # Blank query parameters (e.g. from cached frontend bundles) must also resolve cleanly without HTTP 422
+        r_blank_qs = client.get("/api/reports/consumer-60-audit?bill_month=&toll_plaza=&bill_type=&include_partial=")
+        assert r_blank_qs.status_code == 200
         body = r_audit.json()
         assert body["master_total"] == 60
         assert body["filtered_master_total"] == 60

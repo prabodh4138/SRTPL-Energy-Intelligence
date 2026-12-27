@@ -459,18 +459,19 @@ def get_unbilled_consumers_api(bill_month: str):
 
 @router.get("/billed-unpaid-consumers")
 def get_billed_unpaid_consumers_api(
-    bill_month: str = "ALL",
-    toll_plaza: str = "ALL",
-    bill_type: str = "ALL",
-    include_partial: bool = False,
+    bill_month: str | None = "ALL",
+    toll_plaza: str | None = "ALL",
+    bill_type: str | None = "ALL",
+    include_partial: str | bool | None = False,
     format: str = "json",
 ):
     """Returns consumer-number-wise & month-wise bills already generated where payment is pending (UNPAID or PARTIAL)."""
+    mo, pl, bt, inc = _normalize_audit_query(bill_month, toll_plaza, bill_type, include_partial)
     rows = get_billed_unpaid_consumers(
-        bill_month=bill_month,
-        toll_plaza=toll_plaza,
-        bill_type=bill_type,
-        include_partial=include_partial,
+        bill_month=mo,
+        toll_plaza=pl,
+        bill_type=bt,
+        include_partial=inc,
     )
     fmt = (format or "json").strip().lower()
     if fmt == "json":
@@ -553,19 +554,37 @@ class NonMasterBulkDeletePayload(BaseModel):
     actor: str = "Admin"
 
 
+def _normalize_audit_query(
+    bill_month: str | None,
+    toll_plaza: str | None,
+    bill_type: str | None,
+    include_partial: str | bool | None,
+) -> tuple[str, str, str, bool]:
+    """Coerce empty query parameter values cleanly so blank params never trigger HTTP 422."""
+    mo = (bill_month or "").strip() or "ALL"
+    pl = (toll_plaza or "").strip() or "ALL"
+    bt = (bill_type or "").strip() or "ALL"
+    if isinstance(include_partial, bool):
+        inc = include_partial
+    else:
+        inc = str(include_partial or "").strip().lower() in ("1", "true", "yes", "on")
+    return mo, pl, bt, inc
+
+
 @router.get("/consumer-60-audit")
 def get_consumer_60_audit(
-    bill_month: str = "ALL",
-    toll_plaza: str = "ALL",
-    bill_type: str = "ALL",
-    include_partial: bool = False,
+    bill_month: str | None = "ALL",
+    toll_plaza: str | None = "ALL",
+    bill_type: str | None = "ALL",
+    include_partial: str | bool | None = False,
 ):
     """Return audit report strictly scoped to the 60 authorized consumers plus out-of-60 DB cleanup queue."""
+    mo, pl, bt, inc = _normalize_audit_query(bill_month, toll_plaza, bill_type, include_partial)
     report = compute_consumer_60_audit_report(
-        bill_month=bill_month,
-        toll_plaza=toll_plaza,
-        bill_type=bill_type,
-        include_partial=include_partial,
+        bill_month=mo,
+        toll_plaza=pl,
+        bill_type=bt,
+        include_partial=inc,
     )
     for key in (
         "monthly_summary",
@@ -715,17 +734,18 @@ def _write_audit_sheet(
 
 @router.get("/consumer-60-audit-excel")
 def download_consumer_60_audit_excel(
-    bill_month: str = "ALL",
-    toll_plaza: str = "ALL",
-    bill_type: str = "ALL",
-    include_partial: bool = False,
+    bill_month: str | None = "ALL",
+    toll_plaza: str | None = "ALL",
+    bill_type: str | None = "ALL",
+    include_partial: str | bool | None = False,
 ):
     """Download multi-sheet Excel audit workbook covering all 60 authorized consumers and non-60 blocks."""
+    mo, pl, bt, inc = _normalize_audit_query(bill_month, toll_plaza, bill_type, include_partial)
     audit = compute_consumer_60_audit_report(
-        bill_month=bill_month,
-        toll_plaza=toll_plaza,
-        bill_type=bill_type,
-        include_partial=include_partial,
+        bill_month=mo,
+        toll_plaza=pl,
+        bill_type=bt,
+        include_partial=inc,
     )
     wb = openpyxl.Workbook()
     # Remove default empty sheet cleanly after building audit sheets
@@ -880,7 +900,7 @@ def download_consumer_60_audit_excel(
     out = io.BytesIO()
     wb.save(out)
     out.seek(0)
-    safe_mo = _safe_filename(bill_month, "ALL")
+    safe_mo = _safe_filename(mo, "ALL")
     headers = {"Content-Disposition": f'attachment; filename="SRTPL_60_Consumer_Audit_{safe_mo}.xlsx"'}
     return Response(
         content=out.getvalue(),
