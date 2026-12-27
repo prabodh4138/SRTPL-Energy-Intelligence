@@ -13,6 +13,7 @@ import {
 export type ModuleKey =
   | 'bill-analytics'
   | 'bills-crud'
+  | 'consumer-60-audit'
   | 'bills'
   | 'reports'
   | 'dashboard'
@@ -28,6 +29,7 @@ interface SidebarProps {
 export const BILLING_MODULES: { id: ModuleKey; label: string; number: string; icon: React.FC<{ className?: string }> }[] = [
   { id: 'bill-analytics', label: 'Bill Analytics Dashboard', number: '1', icon: BarChart3 },
   { id: 'bills-crud', label: 'Bills & Receipts CRUD', number: '2', icon: Edit3 },
+  { id: 'consumer-60-audit', label: '60 Consumers Audit', number: '3', icon: ShieldCheck },
 ];
 
 export const PROTECTED_MODULES: { id: ModuleKey; label: string; tag: string; icon: React.FC<{ className?: string }> }[] = [

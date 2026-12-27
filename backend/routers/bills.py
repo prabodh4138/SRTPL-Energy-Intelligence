@@ -60,6 +60,8 @@ from core.db_sync import (
     restore_rejected_bill,
     delete_rejected_bill,
     save_rejected_bill,
+    record_unposted_extraction_archive,
+    is_authorized_60_consumer,
     invalidate_db_caches,
     log_audit_event,
     _clean_kpi_num,
@@ -253,6 +255,75 @@ def _extract_single_item(item_tuple: tuple[int, Any]) -> dict[str, Any]:
         }
 
 
+def _reject_non_master_candidate(
+    item_kind: str,
+    kind_label: str,
+    doc_no: Any,
+    consumer: str,
+    month: str,
+    amt: float,
+    fname: str,
+    raw_payload: dict[str, Any],
+    stats: dict[str, int],
+) -> dict[str, Any]:
+    """Block any bill or receipt whose consumer A/C is outside the authoritative 60-consumer roster."""
+    clean_payload = {k: v for k, v in raw_payload.items() if not isinstance(v, (bytes, bytearray))}
+    ident = str(doc_no or "").strip()
+    ident_clean = "" if ident in ("—", "-", "UNKNOWN") else ident
+    mo_clean = "" if str(month or "").strip() in ("—", "-", "UNKNOWN") else str(month or "").strip()
+    reason = f"Blocked: Consumer A/C '{consumer}' is NOT in the authorized 60 Consumer Master list."
+
+    save_rejected_bill({
+        "item_kind": item_kind,
+        "bill_number": ident_clean or fname,
+        "receipt_no": ident_clean or None if item_kind == "RECEIPT" else None,
+        "consumer_account_no": consumer,
+        "bill_month": mo_clean,
+        "amount": float(amt or 0.0),
+        "source_filename": fname,
+        "rejection_reason": reason,
+        "disposition_action": "BLOCKED_NON_MASTER",
+        "raw_payload": clean_payload,
+    })
+    record_unposted_extraction_archive(
+        {
+            "item_kind": item_kind,
+            "bill_number": ident_clean if item_kind == "BILL" else "",
+            "receipt_no": ident_clean if item_kind == "RECEIPT" else "",
+            "consumer_account_no": consumer,
+            "bill_month": mo_clean,
+            "amount": float(amt or 0.0),
+            "source_filename": fname,
+            "raw_payload": clean_payload,
+        },
+        "BLOCKED_NON_MASTER",
+        reason=reason,
+        actor="System",
+    )
+    invalidate_db_caches("rejected_bucket", "review_queue")
+    stats["duplicates_rejected"] = stats.get("duplicates_rejected", 0) + 1
+    stats["blocked_non_master"] = stats.get("blocked_non_master", 0) + 1
+    log_audit_event(
+        "BLOCKED_NON_MASTER",
+        f"{kind_label} {ident_clean or fname} (A/C {consumer}) blocked: not in 60 Consumer Master",
+        item_kind,
+        ident_clean or fname,
+        "BLOCKED_NON_MASTER",
+    )
+    return {
+        "file": fname,
+        "kind": kind_label,
+        "item_kind": item_kind,
+        "consumer": consumer,
+        "month": month,
+        "identifier": doc_no,
+        "detail": f"BLOCKED · {reason}",
+        "amount": amt,
+        "result": "BLOCKED_NON_MASTER",
+        "payload": raw_payload,
+    }
+
+
 def _process_candidate(
     item: dict[str, Any],
     existing_bills: set[str],
@@ -309,6 +380,9 @@ def _process_candidate(
         # Ensure NO raw file bytes in database
         rec.pop("raw_bytes", None)
         rec.pop("content", None)
+
+        if consumer and consumer not in ("—", "-", "UNKNOWN") and not is_authorized_60_consumer(consumer):
+            return _reject_non_master_candidate("RECEIPT", "Receipt", rec_no, consumer, month, amt, fname, rec, stats)
 
         if not item.get("receipt_no_missing") and (rec_no in existing_receipts or rec_no in seen_receipts_in_batch):
             stats["duplicates_rejected"] += 1
@@ -436,6 +510,9 @@ def _process_candidate(
         bill_dict.pop("raw_bytes", None)
         bill_dict.pop("content", None)
         bill_dict.pop("raw_content", None)
+
+        if ac_no and ac_no not in ("—", "-", "UNKNOWN") and not is_authorized_60_consumer(ac_no):
+            return _reject_non_master_candidate("BILL", "Bill", b_no, ac_no, b_mo, amt, fname, bill_dict, stats)
 
         if not item.get("bill_no_missing") and (b_no in existing_bills or b_no in seen_bills_in_batch):
             stats["duplicates_rejected"] += 1
@@ -632,7 +709,7 @@ async def upload_and_process_bills(files: list[UploadFile] = File(...)):
         seen_receipts_in_batch: set[str] = set()
 
         results = []
-        stats = {"verified": 0, "review": 0, "duplicates_rejected": 0, "failed": 0}
+        stats = {"verified": 0, "review": 0, "duplicates_rejected": 0, "blocked_non_master": 0, "failed": 0}
 
         max_workers = min(8, max(1, len(unpacked_items)))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -649,6 +726,7 @@ async def upload_and_process_bills(files: list[UploadFile] = File(...)):
             "verified": stats["verified"],
             "review": stats["review"],
             "duplicates_rejected": stats["duplicates_rejected"],
+            "blocked_non_master": stats["blocked_non_master"],
             "failed": stats["failed"],
             "candidates": results,
         }
@@ -698,6 +776,7 @@ async def upload_and_process_bills_stream(files: list[UploadFile] = File(...)):
                     "verified": 0,
                     "review": 0,
                     "duplicates_rejected": 0,
+                    "blocked_non_master": 0,
                     "failed": 0,
                     "candidates": [],
                 }) + "\n"
@@ -719,7 +798,7 @@ async def upload_and_process_bills_stream(files: list[UploadFile] = File(...)):
             seen_receipts_in_batch: set[str] = set()
 
             results = []
-            stats = {"verified": 0, "review": 0, "duplicates_rejected": 0, "failed": 0}
+            stats = {"verified": 0, "review": 0, "duplicates_rejected": 0, "blocked_non_master": 0, "failed": 0}
 
             for idx, item in enumerate(unpacked_items):
                 extracted_item = _extract_single_item((idx, item))
@@ -746,6 +825,7 @@ async def upload_and_process_bills_stream(files: list[UploadFile] = File(...)):
                 "verified": stats["verified"],
                 "review": stats["review"],
                 "duplicates_rejected": stats["duplicates_rejected"],
+                "blocked_non_master": stats["blocked_non_master"],
                 "failed": stats["failed"],
                 "candidates": results,
             }) + "\n"
@@ -1152,8 +1232,14 @@ def create_bill_record(payload: BillCrudPayload):
     bill_no = (payload.bill_number or "").strip()
     if not bill_no:
         raise HTTPException(status_code=400, detail="Bill Number is required.")
-    if not (payload.consumer_account_no or "").strip():
+    ac_no = (payload.consumer_account_no or "").strip()
+    if not ac_no:
         raise HTTPException(status_code=400, detail="Consumer Account No. is required.")
+    if not is_authorized_60_consumer(ac_no):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Blocked: Consumer A/C '{ac_no}' is not in the authorized 60 Consumer Master list.",
+        )
     if not (payload.bill_month or "").strip():
         raise HTTPException(status_code=400, detail="Bill Month is required (e.g. 09/2026).")
 
@@ -1252,6 +1338,12 @@ def update_bill_record(bill_number: str, payload: BillCrudPayload):
     patch.pop("edit_notes", None)
 
     merged = {**existing_row, **patch, "bill_number": bill_number}
+    ac_no = str(merged.get("consumer_account_no") or "").strip()
+    if not is_authorized_60_consumer(ac_no):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Blocked: Consumer A/C '{ac_no}' is not in the authorized 60 Consumer Master list.",
+        )
     consumer_map = get_consumer_mapping_dict()
     record = _build_bill_db_record(merged, consumer_map)
     record["bill_number"] = bill_number
@@ -1307,6 +1399,12 @@ def create_receipt_record(payload: ReceiptCrudPayload):
     r_no = (payload.receipt_no or "").strip()
     if not r_no:
         raise HTTPException(status_code=400, detail="Receipt Number is required.")
+    rcp_consumer = (payload.consumer_no or payload.account_no or "").strip()
+    if not is_authorized_60_consumer(rcp_consumer):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Blocked: Consumer A/C '{rcp_consumer}' is not in the authorized 60 Consumer Master list.",
+        )
     if payload.amount_paid is None or payload.amount_paid < 0:
         raise HTTPException(status_code=400, detail="Valid non-negative amount_paid is required.")
 
@@ -1363,6 +1461,13 @@ def update_receipt_record(receipt_no: str, payload: ReceiptCrudPayload):
 
     if not patch:
         raise HTTPException(status_code=400, detail="No update fields supplied.")
+    if "consumer_no" in patch or "account_no" in patch:
+        rcp_consumer = str(patch.get("consumer_no") or patch.get("account_no") or "").strip()
+        if not is_authorized_60_consumer(rcp_consumer):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Blocked: Consumer A/C '{rcp_consumer}' is not in the authorized 60 Consumer Master list.",
+            )
 
     if client:
         try:

@@ -30,7 +30,7 @@ export interface CandidateResult {
   month: string;
   detail: string;
   amount: number;
-  result: 'VERIFIED' | 'REVIEW' | 'FAILED' | 'EXTRACTED' | 'DUPLICATE_REJECTED';
+  result: 'VERIFIED' | 'REVIEW' | 'FAILED' | 'EXTRACTED' | 'DUPLICATE_REJECTED' | 'BLOCKED_NON_MASTER';
   payload: Record<string, any>;
   identifier?: string;
   candidate_id?: string;
@@ -178,4 +178,110 @@ export interface UnbilledConsumerAccount {
   consumer_scope?: string;
   bill_month: string;
   billing_status: string;
+}
+
+export interface Consumer60MonthlySummary {
+  bill_month: string;
+  target_consumers: number;
+  billed_total_consumers: number;
+  billed_and_paid_count: number;
+  billed_payment_pending_count: number;
+  billed_partial_count: number;
+  bill_generation_pending_count: number;
+  extra_non_master_bills_count: number;
+  total_billed_amount: number;
+  total_paid_amount: number;
+  total_outstanding_amount: number;
+  generation_pct: number;
+  clearance_pct: number;
+}
+
+export interface Consumer60BilledItem {
+  consumer_account_no: string;
+  bill_month: string;
+  bill_number: string;
+  receipt_no: string;
+  toll_plaza_id: string;
+  bill_type: string;
+  consumer_scope: string;
+  asset_code: string;
+  location: string;
+  division_name: string;
+  bill_issue_date?: string;
+  due_date?: string;
+  rebate_date?: string;
+  collections_date?: string;
+  payment_type?: string;
+  total_amount_payable: number;
+  amount_paid: number;
+  outstanding_balance: number;
+  payment_status: 'PAID' | 'PARTIAL' | 'UNPAID' | string;
+}
+
+export interface Consumer60MatrixItem {
+  consumer_account_no: string;
+  bill_month: string;
+  toll_plaza_id: string;
+  bill_type: string;
+  consumer_scope: string;
+  asset_code: string;
+  location: string;
+  division_name: string;
+  sanctioned_load_kw: number;
+  bill_number: string;
+  receipt_no: string;
+  total_amount_payable: number;
+  amount_paid: number;
+  outstanding_balance: number;
+  audit_status: string;
+}
+
+export interface NonMasterDeleteItem {
+  source_table: string;
+  record_key: string;
+  key_column?: string | null;
+}
+
+export interface NonMasterRecordItem {
+  source_table: string;
+  key_column: string;
+  record_key: string;
+  document_no: string;
+  consumer_account_no: string;
+  bill_month: string;
+  amount: number;
+  source_filename: string;
+  created_at: string;
+  reason: string;
+}
+
+export interface Consumer60AuditResponse {
+  status: string;
+  master_total: number;
+  filtered_master_total: number;
+  selected_month: string;
+  matrix_month: string;
+  available_months: string[];
+  monthly_summary: Consumer60MonthlySummary[];
+  billed_payment_not_done: Consumer60BilledItem[];
+  bill_generation_pending: Consumer60MatrixItem[];
+  billed_and_paid: Consumer60BilledItem[];
+  billed_partial: Consumer60BilledItem[];
+  consumer_60_matrix: Consumer60MatrixItem[];
+  non_master_records: NonMasterRecordItem[];
+  kpis: {
+    master_total: number;
+    filtered_master_total: number;
+    billed_and_paid_count: number;
+    billed_payment_not_done_count: number;
+    bill_generation_pending_count: number;
+    billed_partial_count: number;
+    non_master_count: number;
+    active_month_paid_count: number;
+    active_month_unpaid_count: number;
+    active_month_gen_pending_count: number;
+    total_billed_amount: number;
+    total_paid_amount: number;
+    total_pending_amount: number;
+  };
 }

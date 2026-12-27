@@ -610,3 +610,332 @@ def test_billed_unpaid_consumers_endpoint_and_analytics_field():
     assert "billed_unpaid_summary" in ana
     assert ana["billed_unpaid_summary"]["unpaid_count"] > 0
     assert len(ana["billed_unpaid_summary"]["months"]) > 0
+
+
+def test_consumer_60_audit_report_criteria_and_excel_mocked():
+    """Verify 60-consumer audit classifies Billed-Unpaid, Bill-Gen-Pending, Billed-Paid counts, non-60 exclusions, and Excel workbook."""
+    import io
+    import pandas as pd
+    import openpyxl
+    from core.db_sync import get_authorized_60_consumer_accounts
+
+    master_list, _ = get_authorized_60_consumer_accounts()
+    assert len(master_list) == 60
+    ht_ac = next(c["consumer_account_no"] for c in master_list if c["bill_type"] == "HT")
+    lt_items = [c["consumer_account_no"] for c in master_list if c["bill_type"] == "LT"]
+    lt_unpaid_10 = lt_items[0]
+    lt_unpaid_09 = lt_items[1]
+
+    fake_merged = pd.DataFrame([
+        {
+            "bill_number": "BILL-60-PAID",
+            "consumer_account_no": ht_ac,
+            "bill_month": "10/2026",
+            "toll_plaza_id": "TP01",
+            "bill_type": "HT",
+            "consumer_scope": "PLAZA",
+            "total_amount_payable": 100000.0,
+            "amount_paid": 100000.0,
+            "receipt_no": "RCP-60-1",
+            "collections_date": "2026-10-15",
+            "payment_type": "ONLINE",
+            "bill_issue_date": "2026-10-02",
+            "due_date": "2026-10-20",
+        },
+        {
+            "bill_number": "BILL-60-UNPAID",
+            "consumer_account_no": lt_unpaid_10,
+            "bill_month": "10/2026",
+            "toll_plaza_id": "TP01",
+            "bill_type": "LT",
+            "consumer_scope": "HIGHWAY",
+            "total_amount_payable": 15000.0,
+            "amount_paid": 0.0,
+            "receipt_no": "",
+            "bill_issue_date": "2026-10-03",
+            "due_date": "2026-10-22",
+        },
+        {
+            "bill_number": "BILL-60-OLD-UNPAID",
+            "consumer_account_no": lt_unpaid_09,
+            "bill_month": "09/2026",
+            "toll_plaza_id": "TP01",
+            "bill_type": "LT",
+            "consumer_scope": "HIGHWAY",
+            "total_amount_payable": 8000.0,
+            "amount_paid": 0.0,
+            "receipt_no": "",
+        },
+        {
+            "bill_number": "BILL-NON60-ROGUE",
+            "consumer_account_no": "999000000999",
+            "bill_month": "10/2026",
+            "toll_plaza_id": "TP01",
+            "bill_type": "LT",
+            "consumer_scope": "HIGHWAY",
+            "total_amount_payable": 5500.0,
+            "amount_paid": 5500.0,
+            "receipt_no": "RCP-ROGUE",
+        },
+    ])
+
+    fake_non_master = [
+        {
+            "source_table": "energy_bills",
+            "key_column": "bill_id",
+            "record_key": "uuid-bill-blank",
+            "document_no": "(NO_BILL_NO)",
+            "consumer_account_no": "",
+            "bill_month": "10/2026",
+            "amount": 1200.0,
+            "source_filename": "rogue_blank.pdf",
+            "created_at": "2026-10-05",
+            "reason": "Blank consumer account",
+        },
+        {
+            "source_table": "payment_receipts",
+            "key_column": "receipt_id",
+            "record_key": "uuid-rcp-rogue",
+            "document_no": "RCP-ROGUE",
+            "consumer_account_no": "999000000999",
+            "bill_month": "10/2026",
+            "amount": 5500.0,
+            "source_filename": "rogue.pdf",
+            "created_at": "2026-10-05",
+            "reason": "Consumer A/C '999000000999' is NOT in 60 Consumer Master list",
+        },
+    ]
+
+    with patch("core.db_sync.get_merged_bill_receipt_reconciliation", return_value=fake_merged), \
+         patch("core.db_sync.scan_non_master_consumer_records", return_value=fake_non_master):
+        client = TestClient(app)
+
+        r_audit = client.get("/api/reports/consumer-60-audit?bill_month=10/2026")
+        assert r_audit.status_code == 200
+        body = r_audit.json()
+        assert body["master_total"] == 60
+        assert body["filtered_master_total"] == 60
+        assert body["matrix_month"] == "10/2026"
+
+        k = body["kpis"]
+        assert k["billed_payment_not_done_count"] == 1
+        assert k["bill_generation_pending_count"] == 58
+        assert k["billed_and_paid_count"] == 1
+        assert k["non_master_count"] == 2
+        assert body["billed_payment_not_done"][0]["consumer_account_no"] == lt_unpaid_10
+        assert body["billed_and_paid"][0]["consumer_account_no"] == ht_ac
+        assert all(row["consumer_account_no"] != "999000000999" for row in body["consumer_60_matrix"])
+
+        oct_summary = next(m for m in body["monthly_summary"] if m["bill_month"] == "10/2026")
+        assert oct_summary["extra_non_master_bills_count"] == 1
+        assert oct_summary["billed_and_paid_count"] == 1
+        assert oct_summary["billed_payment_pending_count"] == 1
+        assert oct_summary["bill_generation_pending_count"] == 58
+
+        r_xlsx = client.get("/api/reports/consumer-60-audit-excel?bill_month=10/2026")
+        assert r_xlsx.status_code == 200
+        assert "spreadsheetml.sheet" in r_xlsx.headers.get("content-type", "")
+        wb = openpyxl.load_workbook(io.BytesIO(r_xlsx.content))
+        assert wb.sheetnames == [
+            "1_Month_Summary_60",
+            "2_Billed_Pay_Pending",
+            "3_Bill_Gen_Pending",
+            "4_Billed_And_Paid",
+            "5_All_60_Matrix",
+            "6_Non_60_Blocked_DB",
+        ]
+        # Non-60 consumer appears strictly on Cleanup sheet, never on 60-consumer audit sheets
+        s2_vals = [str(c.value) for row in wb["2_Billed_Pay_Pending"].iter_rows() for c in row if c.value]
+        s4_vals = [str(c.value) for row in wb["4_Billed_And_Paid"].iter_rows() for c in row if c.value]
+        s6_vals = [str(c.value) for row in wb["6_Non_60_Blocked_DB"].iter_rows() for c in row if c.value]
+        assert lt_unpaid_10 in s2_vals
+        assert "999000000999" not in s2_vals
+        assert ht_ac in s4_vals
+        assert "999000000999" in s6_vals
+
+
+def test_non_60_consumer_blocked_on_upload_review_and_crud():
+    """Verify non-60 consumers are blocked on CRUD APIs, PDF extraction, and Review Queue posting."""
+    from backend.routers.bills import _process_candidate
+    from core.db_sync import (
+        _IN_MEMORY_REVIEW_QUEUE,
+        verify_and_post_bill,
+    )
+
+    client = TestClient(app)
+
+    # 1. CRUD API blocks (403) for bills & receipts outside the 60 list
+    r_b_post = client.post(
+        "/api/bills/register",
+        json={"bill_number": "NON60-B1", "consumer_account_no": "999000000999", "bill_month": "10/2026"},
+    )
+    assert r_b_post.status_code == 403
+
+    fake_sb = MagicMock()
+    fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[{"bill_number": "EXISTING-B1", "consumer_account_no": "416000000110", "bill_month": "10/2026"}]
+    )
+    with patch("backend.routers.bills.get_supabase_client", return_value=fake_sb):
+        r_b_put = client.put(
+            "/api/bills/register/EXISTING-B1",
+            json={"consumer_account_no": "999000000999"},
+        )
+        assert r_b_put.status_code == 403
+
+    r_r_post = client.post(
+        "/api/bills/receipts",
+        json={"receipt_no": "NON60-R1", "consumer_no": "813001070067", "amount_paid": 1000.0},
+    )
+    assert r_r_post.status_code == 403
+
+    r_r_put = client.put(
+        "/api/bills/receipts/EXISTING-R1",
+        json={"consumer_no": "813001070067"},
+    )
+    assert r_r_put.status_code == 403
+
+    # 2. Extraction candidate processor blocks non-60 bill & receipt immediately (not posted, not queued)
+    rejected_calls: list[dict] = []
+    archive_calls: list[tuple] = []
+    stats = {"verified": 0, "review": 0, "duplicates_rejected": 0, "blocked_non_master": 0, "failed": 0}
+
+    with patch("backend.routers.bills.save_energy_bill", side_effect=AssertionError("Must not save non-60 bill")), \
+         patch("backend.routers.bills.save_payment_receipt", side_effect=AssertionError("Must not save non-60 receipt")), \
+         patch("backend.routers.bills.save_to_review_queue", side_effect=AssertionError("Must not hold non-60 consumer")), \
+         patch("backend.routers.bills.save_rejected_bill", side_effect=lambda rec: rejected_calls.append(rec)), \
+         patch("backend.routers.bills.record_unposted_extraction_archive", side_effect=lambda rec, disp, **kw: archive_calls.append((disp, rec))), \
+         patch("backend.routers.bills.invalidate_db_caches"), \
+         patch("backend.routers.bills.log_audit_event"):
+        res_bill = _process_candidate(
+            {
+                "file": "rogue_bill.pdf",
+                "kind": "Bill",
+                "is_receipt": False,
+                "error": None,
+                "identifier": "EB-ROGUE-1",
+                "consumer": "999000000999",
+                "month": "10/2026",
+                "amount": 5000.0,
+                "basis": "ACTUAL",
+                "bill_no_missing": False,
+                "payload": {"bill_number": "EB-ROGUE-1", "consumer_account_no": "999000000999", "total_amount_payable": 5000.0},
+                "verifier_result": {"is_valid": True, "audit_status": "VERIFIED ✓"},
+            },
+            existing_bills=set(),
+            existing_receipts=set(),
+            seen_bills_in_batch=set(),
+            seen_receipts_in_batch=set(),
+            stats=stats,
+        )
+        res_rcp = _process_candidate(
+            {
+                "file": "rogue_rcp.pdf",
+                "kind": "Receipt",
+                "is_receipt": True,
+                "error": None,
+                "identifier": "RCP-ROGUE-1",
+                "consumer": "413001070300",
+                "month": "10/2026",
+                "amount": 3200.0,
+                "receipt_no_missing": False,
+                "payload": {"receipt_no": "RCP-ROGUE-1", "consumer_no": "413001070300", "amount_paid": 3200.0},
+            },
+            existing_bills=set(),
+            existing_receipts=set(),
+            seen_bills_in_batch=set(),
+            seen_receipts_in_batch=set(),
+            stats=stats,
+        )
+
+    assert res_bill["result"] == "BLOCKED_NON_MASTER"
+    assert res_rcp["result"] == "BLOCKED_NON_MASTER"
+    assert stats["blocked_non_master"] == 2
+    assert len(rejected_calls) == 2
+    assert [d for d, _ in archive_calls] == ["BLOCKED_NON_MASTER", "BLOCKED_NON_MASTER"]
+
+    # 3. Review Queue posting blocks non-60 consumer for both bills & receipts
+    cid_bill = "test-non60-bill-post"
+    cid_rcp = "test-non60-rcp-post"
+    _IN_MEMORY_REVIEW_QUEUE[cid_bill] = {
+        "candidate_id": cid_bill,
+        "item_kind": "BILL",
+        "bill_number": "REV-NON60-1",
+        "consumer_account_no": "999000000999",
+        "bill_month": "10/2026",
+        "amount": 1200.0,
+        "raw_payload": {"bill_number": "REV-NON60-1", "consumer_account_no": "999000000999"},
+    }
+    _IN_MEMORY_REVIEW_QUEUE[cid_rcp] = {
+        "candidate_id": cid_rcp,
+        "item_kind": "RECEIPT",
+        "receipt_no": "REV-RCP-NON60-1",
+        "consumer_account_no": "413001070300",
+        "consumer_no": "413001070300",
+        "bill_month": "10/2026",
+        "amount": 900.0,
+        "raw_payload": {"receipt_no": "REV-RCP-NON60-1", "consumer_no": "413001070300"},
+    }
+    try:
+        with patch("core.db_sync.get_supabase_client", return_value=None):
+            b_res = verify_and_post_bill(cid_bill, {"consumer_account_no": "999000000999"})
+            r_res = verify_and_post_bill(cid_rcp, {"consumer_no": "413001070300"})
+            assert b_res["status"] == "ERROR"
+            assert "60 consumer master" in b_res["message"].lower()
+            assert r_res["status"] == "ERROR"
+            assert "60 consumer master" in r_res["message"].lower()
+    finally:
+        _IN_MEMORY_REVIEW_QUEUE.pop(cid_bill, None)
+        _IN_MEMORY_REVIEW_QUEUE.pop(cid_rcp, None)
+
+
+def test_delete_non_master_consumer_records_cleanup_api():
+    """Verify Admin cleanup endpoints refuse authorized 60 consumers and delete+archive non-60 rows cleanly."""
+    from core.db_sync import get_authorized_60_consumer_accounts
+
+    valid_ac = get_authorized_60_consumer_accounts()[0][0]["consumer_account_no"]
+    client = TestClient(app)
+
+    def _make_cleanup_sb(select_rows):
+        sb = MagicMock()
+        tbl = MagicMock()
+        sb.table.return_value = tbl
+        tbl.select.return_value.eq.return_value.execute.return_value = MagicMock(data=select_rows)
+        tbl.delete.return_value.eq.return_value.execute.return_value = MagicMock(data=select_rows)
+        tbl.upsert.return_value.execute.return_value = MagicMock(data=select_rows)
+        tbl.insert.return_value.execute.return_value = MagicMock(data=select_rows)
+        return sb
+
+    # Refusal guard when caller passes an authorized 60-consumer key
+    sb_valid = _make_cleanup_sb([{"bill_id": "b-valid", "bill_number": "EB-1", "consumer_account_no": valid_ac}])
+    with patch("core.db_sync.get_supabase_client", return_value=sb_valid):
+        r_refuse = client.post(
+            "/api/reports/non-master-records/delete",
+            json={"source_table": "energy_bills", "record_key": "b-valid", "key_column": "bill_id"},
+        )
+        assert r_refuse.status_code == 400
+        assert "refused" in r_refuse.json()["detail"].lower()
+
+    # Valid bulk deletion of blank consumer + non-60 receipt
+    sb_rogue = _make_cleanup_sb([{"bill_id": "uuid-blank-1", "bill_number": "", "consumer_account_no": ""}])
+    archived: list[dict] = []
+    with patch("core.db_sync.get_supabase_client", return_value=sb_rogue), \
+         patch("core.db_sync.record_unposted_extraction_archive", side_effect=lambda rec, disp, **kw: archived.append({"disp": disp, **rec})), \
+         patch("core.db_sync.invalidate_db_caches"), \
+         patch("core.db_sync.log_audit_event"):
+        r_bulk = client.post(
+            "/api/reports/non-master-records/bulk-delete",
+            json={
+                "records": [
+                    {"source_table": "energy_bills", "record_key": "uuid-blank-1", "key_column": "bill_id"},
+                    {"source_table": "payment_receipts", "record_key": "uuid-rcp-rogue", "key_column": "receipt_id"},
+                ],
+                "reason": "Audit cleanup test",
+            },
+        )
+        assert r_bulk.status_code == 200
+        payload = r_bulk.json()
+        assert payload["status"] == "SUCCESS"
+        assert payload["deleted_count"] == 2
+        assert len(archived) == 2
+        assert all(item["disp"] == "NON_MASTER_DELETED" for item in archived)
+

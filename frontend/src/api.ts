@@ -1,3 +1,5 @@
+import type { Consumer60AuditResponse, NonMasterDeleteItem } from './types';
+
 const isValidHttpUrl = (raw: string): boolean => {
   try {
     const parsed = new URL(raw.trim());
@@ -560,6 +562,50 @@ export const api = {
       format,
     }),
   getUnpostedArchive: (limit = 200) => fetchGetJson(buildUrl('/bills/unposted-archive', { limit })),
+
+  // --- 60 Authoritative Consumers Audit + Non-60 DB Cleanup ---
+  getConsumer60Audit: async (filters?: {
+    bill_month?: string;
+    toll_plaza?: string;
+    bill_type?: string;
+    include_partial?: boolean;
+  }): Promise<Consumer60AuditResponse> => {
+    const url = buildUrl('/reports/consumer-60-audit', {
+      bill_month: filters?.bill_month && filters.bill_month !== 'ALL' ? filters.bill_month : undefined,
+      toll_plaza: filters?.toll_plaza && filters.toll_plaza !== 'ALL' ? filters.toll_plaza : undefined,
+      bill_type: filters?.bill_type && filters.bill_type !== 'ALL' ? filters.bill_type : undefined,
+      include_partial: filters?.include_partial ? true : undefined,
+    });
+    return fetchGetJson(url);
+  },
+  downloadConsumer60AuditExcelUrl: (
+    billMonth = 'ALL',
+    tollPlaza = 'ALL',
+    billType = 'ALL',
+    includePartial = false
+  ) =>
+    buildUrl('/reports/consumer-60-audit-excel', {
+      bill_month: billMonth,
+      toll_plaza: tollPlaza,
+      bill_type: billType,
+      include_partial: includePartial,
+    }),
+  deleteNonMasterRecord: async (
+    payload: NonMasterDeleteItem & { reason?: string; actor?: string }
+  ) =>
+    mutateJson(buildUrl('/reports/non-master-records/delete'), {
+      method: 'POST',
+      ...jsonBody(payload),
+    }),
+  bulkDeleteNonMasterRecords: async (payload: {
+    records: NonMasterDeleteItem[];
+    reason?: string;
+    actor?: string;
+  }) =>
+    mutateJson(buildUrl('/reports/non-master-records/bulk-delete'), {
+      method: 'POST',
+      ...jsonBody(payload),
+    }),
 
   // --- SRTPL Energy Bills & Receipts Analytics + Full CRUD APIs ---
   getBillAnalytics: async (

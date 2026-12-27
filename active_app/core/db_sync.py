@@ -2121,6 +2121,45 @@ def get_consumer_mapping_dict() -> dict[str, dict[str, Any]]:
 
 
 
+_AUTHORIZED_60_CONSUMER_SET: frozenset[str] = frozenset(
+    str(c.get("consumer_account_no") or "").strip()
+    for c in DEFAULT_CONSUMER_ACCOUNTS
+    if str(c.get("consumer_account_no") or "").strip()
+)
+
+
+def get_authorized_60_consumer_accounts() -> tuple[list[dict[str, Any]], set[str]]:
+    """Return the exact 60 authoritative consumer accounts and their ID set."""
+    live_df = get_all_consumer_accounts()
+    by_ac: dict[str, dict[str, Any]] = {}
+    if live_df is not None and not live_df.empty and "consumer_account_no" in live_df.columns:
+        for rec in live_df.to_dict(orient="records"):
+            ac = str(rec.get("consumer_account_no") or "").strip()
+            if ac in _AUTHORIZED_60_CONSUMER_SET and ac not in by_ac:
+                by_ac[ac] = dict(rec)
+    for rec in DEFAULT_CONSUMER_ACCOUNTS:
+        ac = str(rec.get("consumer_account_no") or "").strip()
+        if ac in _AUTHORIZED_60_CONSUMER_SET and ac not in by_ac:
+            by_ac[ac] = dict(rec)
+    ordered = sorted(
+        by_ac.values(),
+        key=lambda r: (
+            str(r.get("toll_plaza_id") or "TP01"),
+            0 if str(r.get("bill_type") or "").upper() == "HT" else 1,
+            str(r.get("consumer_account_no") or ""),
+        ),
+    )
+    return ordered, set(_AUTHORIZED_60_CONSUMER_SET)
+
+
+def is_authorized_60_consumer(consumer_no: Any) -> bool:
+    """True strictly when `consumer_no` belongs to the 60 authorized master consumer accounts."""
+    ac = str(consumer_no or "").strip()
+    if not ac or ac in ("—", "-", "UNKNOWN"):
+        return False
+    return ac in _AUTHORIZED_60_CONSUMER_SET
+
+
 def save_consumer_account(record: dict[str, Any]) -> dict[str, Any]:
 
     """Upsert a consumer master record into Supabase and local session state."""
@@ -7458,6 +7497,9 @@ def _post_review_receipt_candidate(candidate_id: str, cand: dict[str, Any]) -> d
     cno = str(_pick_defined(cand, "consumer_no", "Consumer No", "consumer_account_no", "account_no", "Account NO") or "").strip()
     if not cno or cno in ("—", "-"):
         return {"status": "ERROR", "message": "Consumer Account No. cannot be blank when posting receipt."}
+    if not is_authorized_60_consumer(cno):
+        log_audit_event("BLOCKED_NON_MASTER_CONSUMER", f"Blocked receipt #{r_no} for non-60 consumer {cno}", "RECEIPT", r_no, "BLOCKED")
+        return {"status": "ERROR", "message": f"Blocked: Consumer A/C '{cno}' is NOT in the authorized 60 Consumer Master list."}
 
     b_mo = _safe_norm_month(cand.get("bill_month") or "")
     amt = _num(_pick_defined(cand, "amount_paid", "Amount Paid", "amount", "total_amount_payable"))
@@ -7574,6 +7616,9 @@ def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None =
 
     if not b_no or b_no in ("—", "-"):
         return {"status": "ERROR", "message": "Bill Number cannot be blank when posting to official register."}
+    if not is_authorized_60_consumer(ac_no):
+        log_audit_event("BLOCKED_NON_MASTER_CONSUMER", f"Blocked bill #{b_no} for non-60 consumer '{ac_no}'", "BILL", b_no, "BLOCKED")
+        return {"status": "ERROR", "message": f"Blocked: Consumer A/C '{ac_no}' is NOT in the authorized 60 Consumer Master list."}
 
     # Duplicate check: active (non-voided) exact bill number or normalized consumer + month + ACTUAL
     existing_bills = get_all_energy_bills()
@@ -9175,3 +9220,450 @@ def get_billed_unpaid_consumers(
         )
     )
     return pending_rows
+
+
+def scan_non_master_consumer_records() -> list[dict[str, Any]]:
+    """Scan all billing/receipt/queue tables for rows whose consumer A/C is blank or NOT in the 60 Consumer Master list."""
+    master_set = _AUTHORIZED_60_CONSUMER_SET
+    client = get_supabase_client()
+    rogue: list[dict[str, Any]] = []
+
+    def _add_row(
+        table: str,
+        key_col: str,
+        row: dict[str, Any],
+        ac_val: Any,
+        doc_val: Any,
+        amt_val: Any,
+        src_val: Any,
+    ) -> None:
+        ac = str(ac_val or "").strip()
+        if ac in master_set:
+            return
+        r_key = str(row.get(key_col) or doc_val or "").strip()
+        rogue.append({
+            "source_table": table,
+            "key_column": key_col if row.get(key_col) else ("bill_number" if table == "energy_bills" else key_col),
+            "record_key": r_key,
+            "document_no": str(doc_val or "—").strip() or "—",
+            "consumer_account_no": ac or "(BLANK)",
+            "bill_month": _safe_norm_month(row.get("bill_month") or "") or str(row.get("bill_month") or "—"),
+            "amount": round(_clean_kpi_num(amt_val), 2),
+            "source_filename": str(src_val or "—").strip() or "—",
+            "created_at": str(row.get("created_at") or ""),
+            "reason": "Blank consumer number" if not ac else "Not in 60 Consumer Master list",
+        })
+
+    def _fetch_table(table: str, order_col: str) -> list[dict[str, Any]]:
+        if client and not _is_relation_missing(table, client):
+            try:
+                rows = _fetch_all_rows(
+                    lambda t=table, oc=order_col: client.table(t).select("*").order(oc)
+                    if _is_cacheable_client(client)
+                    else client.table(t).select("*"),
+                    client,
+                )
+                return rows or []
+            except Exception:
+                return []
+        return []
+
+    eb_rows = _fetch_table("energy_bills", "bill_number") or (
+        list(_IN_MEMORY_UPLOADED_BILLS.values()) if not client else []
+    )
+    for r in eb_rows:
+        _add_row(
+            "energy_bills",
+            "bill_id",
+            r,
+            r.get("consumer_account_no"),
+            r.get("bill_number"),
+            r.get("total_amount_payable") or r.get("current_total"),
+            r.get("source_filename"),
+        )
+
+    pr_rows = _fetch_table("payment_receipts", "receipt_no") or (
+        list(_IN_MEMORY_PAYMENT_RECEIPTS.values()) if not client else []
+    )
+    for r in pr_rows:
+        cno = str(r.get("consumer_no") or "").strip() or str(r.get("account_no") or "").strip()
+        _add_row(
+            "payment_receipts",
+            "receipt_id",
+            r,
+            cno,
+            r.get("receipt_no"),
+            r.get("amount_paid"),
+            r.get("source_pdf"),
+        )
+
+    prov_rows = _fetch_table("energy_bills_provisional", "bill_number") or (
+        list(_IN_MEMORY_PROVISIONAL_BILLS.values()) if not client else []
+    )
+    for r in prov_rows:
+        _add_row(
+            "energy_bills_provisional",
+            "bill_id",
+            r,
+            r.get("consumer_account_no"),
+            r.get("bill_number"),
+            r.get("total_amount_payable") or r.get("current_total"),
+            r.get("source_filename"),
+        )
+
+    rq_rows = _fetch_table("bill_review_queue", "candidate_id") or (
+        list(_IN_MEMORY_REVIEW_QUEUE.values()) if not client else []
+    )
+    for r in rq_rows:
+        _add_row(
+            "bill_review_queue",
+            "candidate_id",
+            r,
+            r.get("consumer_account_no"),
+            r.get("receipt_no") or r.get("bill_number"),
+            r.get("amount"),
+            r.get("source_filename"),
+        )
+
+    alloc_rows = _fetch_table("receipt_allocations", "allocation_id")
+    for r in alloc_rows:
+        _add_row(
+            "receipt_allocations",
+            "allocation_id",
+            r,
+            r.get("consumer_account_no"),
+            f"{r.get('receipt_no') or ''} -> {r.get('bill_number') or ''}".strip(" ->"),
+            r.get("allocated_amount"),
+            "receipt_allocations",
+        )
+
+    rogue.sort(key=lambda x: (x["source_table"], x["consumer_account_no"], x["bill_month"]))
+    return rogue
+
+
+_ALLOWED_CLEANUP_TABLES: dict[str, tuple[str, ...]] = {
+    "energy_bills": ("bill_id", "bill_number"),
+    "payment_receipts": ("receipt_id", "receipt_no"),
+    "energy_bills_provisional": ("bill_id", "bill_number"),
+    "bill_review_queue": ("candidate_id",),
+    "receipt_allocations": ("allocation_id",),
+}
+
+
+def delete_non_master_consumer_record(
+    source_table: str,
+    record_key: str,
+    key_column: str | None = None,
+    reason: str = "Deleted non-60-master consumer record by Admin",
+    actor: str = "Admin",
+) -> dict[str, Any]:
+    """Delete a non-authorized consumer row from Supabase and archive snapshot permanently in unposted_extraction_archive."""
+    if source_table not in _ALLOWED_CLEANUP_TABLES:
+        return {"status": "ERROR", "message": f"Unsupported table '{source_table}'"}
+    if record_key is None or (str(record_key) == "" and key_column != "bill_number"):
+        return {"status": "ERROR", "message": "Valid record_key is required"}
+
+    allowed_cols = _ALLOWED_CLEANUP_TABLES[source_table]
+    col = key_column if (key_column in allowed_cols) else allowed_cols[0]
+
+    client = get_supabase_client()
+    deleted_rows: list[dict[str, Any]] = []
+
+    if client:
+        try:
+            sel = client.table(source_table).select("*").eq(col, record_key).execute()
+            existing_rows = list(sel.data or []) if sel else []
+            for ex in existing_rows:
+                ac = str(ex.get("consumer_account_no") or ex.get("consumer_no") or ex.get("account_no") or "").strip()
+                if is_authorized_60_consumer(ac):
+                    return {"status": "ERROR", "message": f"Refused: {ac} is an authorized 60-master consumer."}
+            if source_table == "energy_bills":
+                for ex in existing_rows:
+                    bno = str(ex.get("bill_number") or "").strip()
+                    if bno:
+                        try:
+                            client.table("receipt_allocations").delete().eq("bill_number", bno).execute()
+                        except Exception:
+                            pass
+            elif source_table == "payment_receipts":
+                for ex in existing_rows:
+                    rno = str(ex.get("receipt_no") or "").strip()
+                    if rno:
+                        try:
+                            client.table("receipt_allocations").delete().eq("receipt_no", rno).execute()
+                        except Exception:
+                            pass
+
+            del_res = client.table(source_table).delete().eq(col, record_key).execute()
+            deleted_rows = list(del_res.data or []) if del_res else existing_rows
+        except Exception as exc:
+            return {"status": "ERROR", "message": str(exc)}
+
+    # Also clean in-memory stores cleanly
+    for mem_map in (_IN_MEMORY_UPLOADED_BILLS, _IN_MEMORY_PAYMENT_RECEIPTS, _IN_MEMORY_REVIEW_QUEUE):
+        for k in list(mem_map.keys()):
+            row = mem_map[k]
+            if str(row.get(col) or k) == str(record_key) or k == str(record_key):
+                deleted_rows.append(dict(row))
+                mem_map.pop(k, None)
+
+    for snap in (deleted_rows[:1] or [{col: record_key}]):
+        record_unposted_extraction_archive(
+            {
+                "item_kind": "RECEIPT" if source_table == "payment_receipts" else "BILL",
+                "bill_number": snap.get("bill_number"),
+                "receipt_no": snap.get("receipt_no"),
+                "consumer_account_no": snap.get("consumer_account_no") or snap.get("consumer_no") or snap.get("account_no"),
+                "bill_month": snap.get("bill_month"),
+                "amount": snap.get("total_amount_payable") or snap.get("amount_paid") or snap.get("amount") or snap.get("allocated_amount") or 0.0,
+                "source_filename": snap.get("source_filename") or snap.get("source_pdf") or source_table,
+                "hold_reason_code": "NON_MASTER_CONSUMER_DELETED",
+                "raw_payload": snap,
+            },
+            "NON_MASTER_DELETED",
+            reason=f"{source_table}: {reason}",
+            actor=actor,
+        )
+
+    invalidate_db_caches("bills", "receipts", "review_queue")
+    log_audit_event("NON_MASTER_RECORD_DELETED", f"Deleted {source_table}[{col}={record_key}]: {reason}", source_table.upper(), str(record_key), "DELETED")
+    return {"status": "SUCCESS", "source_table": source_table, "record_key": record_key, "deleted_count": max(1, len(deleted_rows))}
+
+
+def compute_consumer_60_audit_report(
+    bill_month: str = "ALL",
+    toll_plaza: str = "ALL",
+    bill_type: str = "ALL",
+    include_partial: bool = False,
+) -> dict[str, Any]:
+    """Build complete audit dataset exclusively for the 60 authorized consumers plus detected out-of-60 rogue records."""
+    master_list, master_set = get_authorized_60_consumer_accounts()
+    p_filter = str(toll_plaza or "ALL").strip().upper()
+    t_filter = str(bill_type or "ALL").strip().upper()
+    m_filter = _safe_norm_month(bill_month) if (bill_month and str(bill_month).strip().upper() != "ALL") else "ALL"
+
+    target_consumers = [
+        c for c in master_list
+        if (p_filter == "ALL" or str(c.get("toll_plaza_id") or "").upper() == p_filter)
+        and (t_filter == "ALL" or str(c.get("bill_type") or "").upper() == t_filter)
+    ]
+    target_map = {str(c.get("consumer_account_no") or "").strip(): c for c in target_consumers}
+    target_set = set(target_map.keys())
+    target_count = len(target_consumers)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        f_merged = executor.submit(get_merged_bill_receipt_reconciliation)
+        f_non_master = executor.submit(scan_non_master_consumer_records)
+        merged_df = f_merged.result()
+        non_master_records = f_non_master.result()
+
+    def _m_sort(m: Any) -> tuple[int, int, str]:
+        s = _safe_norm_month(m)
+        parts = s.split("/")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return (int(parts[1]), int(parts[0]), s)
+        return (0, 0, s)
+
+    # Index billed records strictly matching the filtered 60 consumer roster per (month, consumer_account_no)
+    month_consumer_rows: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    extra_non_master_by_month: dict[str, int] = {}
+    all_months_set: set[str] = set()
+
+    if merged_df is not None and not merged_df.empty:
+        for raw in merged_df.to_dict(orient="records"):
+            b_no = str(raw.get("bill_number") or "").strip()
+            if not b_no or b_no in ("—", "-", "?"):
+                continue
+            norm_m = _safe_norm_month(raw.get("bill_month") or "")
+            if not norm_m or norm_m in ("—", "-", "?"):
+                continue
+            ac = str(raw.get("consumer_account_no") or "").strip()
+            all_months_set.add(norm_m)
+            if ac not in master_set:
+                extra_non_master_by_month[norm_m] = extra_non_master_by_month.get(norm_m, 0) + 1
+                continue
+            if ac not in target_set:
+                continue
+            month_consumer_rows.setdefault(norm_m, {}).setdefault(ac, []).append(raw)
+
+    sorted_months = sorted(all_months_set, key=_m_sort, reverse=True)
+    matrix_month = m_filter if m_filter != "ALL" else (sorted_months[0] if sorted_months else "")
+
+    monthly_summary: list[dict[str, Any]] = []
+    billed_payment_not_done: list[dict[str, Any]] = []
+    billed_and_paid: list[dict[str, Any]] = []
+    billed_partial: list[dict[str, Any]] = []
+
+    for mo in sorted_months:
+        by_ac = month_consumer_rows.get(mo, {})
+        mo_billed_cnt = len(by_ac)
+        mo_paid_cnt = 0
+        mo_unpaid_cnt = 0
+        mo_partial_cnt = 0
+        mo_gen_pending_cnt = max(0, target_count - mo_billed_cnt)
+        mo_billed_amt = 0.0
+        mo_paid_amt = 0.0
+        mo_out_amt = 0.0
+
+        for ac, rows_list in by_ac.items():
+            meta = target_map.get(ac, {})
+            # Aggregate multiple bills cleanly if any, preserving primary bill metadata
+            tot_billed = round(sum(_clean_kpi_num(x.get("total_amount_payable")) for x in rows_list), 2)
+            tot_paid = round(sum(_clean_kpi_num(x.get("amount_paid")) for x in rows_list), 2)
+            tot_out = round(max(0.0, tot_billed - tot_paid), 2)
+
+            if tot_out <= 1.0 and tot_paid > 0.0:
+                c_stat = "PAID"
+                mo_paid_cnt += 1
+            elif tot_paid > 0.0:
+                c_stat = "PARTIAL"
+                mo_partial_cnt += 1
+            else:
+                c_stat = "UNPAID"
+                mo_unpaid_cnt += 1
+
+            mo_billed_amt += tot_billed
+            mo_paid_amt += tot_paid
+            mo_out_amt += tot_out
+
+            if m_filter != "ALL" and mo != m_filter:
+                continue
+
+            primary = rows_list[0]
+            bill_nums = ", ".join(dict.fromkeys(str(x.get("bill_number") or "").strip() for x in rows_list if x.get("bill_number")))
+            rec_nums = ", ".join(dict.fromkeys(str(x.get("receipt_no") or "").strip() for x in rows_list if x.get("receipt_no")))
+            entry = {
+                "consumer_account_no": ac,
+                "bill_month": mo,
+                "bill_number": bill_nums,
+                "receipt_no": rec_nums or "—",
+                "toll_plaza_id": str(meta.get("toll_plaza_id") or primary.get("toll_plaza_id") or "TP01"),
+                "bill_type": str(meta.get("bill_type") or primary.get("bill_type") or "LT"),
+                "consumer_scope": str(meta.get("consumer_scope") or primary.get("consumer_scope") or "HIGHWAY"),
+                "asset_code": str(meta.get("asset_code") or "—"),
+                "location": str(meta.get("location") or "—"),
+                "division_name": str(meta.get("division_name") or "SED"),
+                "bill_issue_date": str(primary.get("bill_issue_date") or "—"),
+                "due_date": str(primary.get("due_date") or "—"),
+                "rebate_date": str(primary.get("rebate_date") or "—"),
+                "collections_date": str(primary.get("collections_date") or "—"),
+                "payment_type": str(primary.get("payment_type") or "—"),
+                "total_amount_payable": tot_billed,
+                "amount_paid": tot_paid,
+                "outstanding_balance": tot_out,
+                "payment_status": c_stat,
+            }
+            if c_stat == "PAID":
+                billed_and_paid.append(entry)
+            elif c_stat == "PARTIAL":
+                billed_partial.append(entry)
+                if include_partial:
+                    billed_payment_not_done.append(entry)
+            else:
+                billed_payment_not_done.append(entry)
+
+        monthly_summary.append({
+            "bill_month": mo,
+            "target_consumers": target_count,
+            "billed_total_consumers": mo_billed_cnt,
+            "billed_and_paid_count": mo_paid_cnt,
+            "billed_payment_pending_count": mo_unpaid_cnt,
+            "billed_partial_count": mo_partial_cnt,
+            "bill_generation_pending_count": mo_gen_pending_cnt,
+            "extra_non_master_bills_count": extra_non_master_by_month.get(mo, 0),
+            "total_billed_amount": round(mo_billed_amt, 2),
+            "total_paid_amount": round(mo_paid_amt, 2),
+            "total_outstanding_amount": round(mo_out_amt, 2),
+            "generation_pct": round((mo_billed_cnt / target_count * 100.0), 1) if target_count > 0 else 0.0,
+            "clearance_pct": round((mo_paid_cnt / mo_billed_cnt * 100.0), 1) if mo_billed_cnt > 0 else 0.0,
+        })
+
+    # Bill Generation Pending & Complete 60-Consumer Matrix for `matrix_month`
+    bill_generation_pending: list[dict[str, Any]] = []
+    consumer_60_matrix: list[dict[str, Any]] = []
+    matrix_by_ac = month_consumer_rows.get(matrix_month, {}) if matrix_month else {}
+
+    for meta in target_consumers:
+        ac = str(meta.get("consumer_account_no") or "").strip()
+        rows_list = matrix_by_ac.get(ac)
+        if not rows_list:
+            gen_row = {
+                "consumer_account_no": ac,
+                "bill_month": matrix_month or "—",
+                "toll_plaza_id": str(meta.get("toll_plaza_id") or "TP01"),
+                "bill_type": str(meta.get("bill_type") or "LT"),
+                "consumer_scope": str(meta.get("consumer_scope") or "HIGHWAY"),
+                "asset_code": str(meta.get("asset_code") or "—"),
+                "location": str(meta.get("location") or "—"),
+                "division_name": str(meta.get("division_name") or "SED"),
+                "sanctioned_load_kw": float(_clean_kpi_num(meta.get("sanctioned_load_kw"), 10.0)),
+                "bill_number": "—",
+                "receipt_no": "—",
+                "total_amount_payable": 0.0,
+                "amount_paid": 0.0,
+                "outstanding_balance": 0.0,
+                "audit_status": "BILL GENERATION PENDING",
+            }
+            bill_generation_pending.append(gen_row)
+            consumer_60_matrix.append(gen_row)
+        else:
+            primary = rows_list[0]
+            tot_billed = round(sum(_clean_kpi_num(x.get("total_amount_payable")) for x in rows_list), 2)
+            tot_paid = round(sum(_clean_kpi_num(x.get("amount_paid")) for x in rows_list), 2)
+            tot_out = round(max(0.0, tot_billed - tot_paid), 2)
+            if tot_out <= 1.0 and tot_paid > 0.0:
+                a_stat = "BILLED & PAYMENT DONE"
+            elif tot_paid > 0.0:
+                a_stat = "BILLED · PARTIAL BALANCE"
+            else:
+                a_stat = "BILLED · PAYMENT NOT DONE"
+            consumer_60_matrix.append({
+                "consumer_account_no": ac,
+                "bill_month": matrix_month,
+                "toll_plaza_id": str(meta.get("toll_plaza_id") or "TP01"),
+                "bill_type": str(meta.get("bill_type") or "LT"),
+                "consumer_scope": str(meta.get("consumer_scope") or "HIGHWAY"),
+                "asset_code": str(meta.get("asset_code") or "—"),
+                "location": str(meta.get("location") or "—"),
+                "division_name": str(meta.get("division_name") or "SED"),
+                "sanctioned_load_kw": float(_clean_kpi_num(meta.get("sanctioned_load_kw"), 10.0)),
+                "bill_number": ", ".join(dict.fromkeys(str(x.get("bill_number") or "").strip() for x in rows_list if x.get("bill_number"))),
+                "receipt_no": ", ".join(dict.fromkeys(str(x.get("receipt_no") or "").strip() for x in rows_list if x.get("receipt_no"))) or "—",
+                "total_amount_payable": tot_billed,
+                "amount_paid": tot_paid,
+                "outstanding_balance": tot_out,
+                "audit_status": a_stat,
+            })
+
+    # Compute top KPI summary across filtered scope
+    active_summary = next((s for s in monthly_summary if s["bill_month"] == matrix_month), None)
+    return {
+        "status": "SUCCESS",
+        "master_total": len(master_list),
+        "filtered_master_total": target_count,
+        "selected_month": m_filter,
+        "matrix_month": matrix_month,
+        "available_months": sorted_months,
+        "monthly_summary": monthly_summary,
+        "billed_payment_not_done": billed_payment_not_done,
+        "bill_generation_pending": bill_generation_pending,
+        "billed_and_paid": billed_and_paid,
+        "billed_partial": billed_partial,
+        "consumer_60_matrix": consumer_60_matrix,
+        "non_master_records": non_master_records,
+        "kpis": {
+            "master_total": len(master_list),
+            "filtered_master_total": target_count,
+            "billed_and_paid_count": len(billed_and_paid),
+            "billed_payment_not_done_count": len(billed_payment_not_done),
+            "bill_generation_pending_count": len(bill_generation_pending),
+            "billed_partial_count": len(billed_partial),
+            "non_master_count": len(non_master_records),
+            "active_month_paid_count": active_summary["billed_and_paid_count"] if active_summary else 0,
+            "active_month_unpaid_count": active_summary["billed_payment_pending_count"] if active_summary else 0,
+            "active_month_gen_pending_count": active_summary["bill_generation_pending_count"] if active_summary else target_count,
+            "total_billed_amount": round(sum(x["total_billed_amount"] for x in monthly_summary if m_filter == "ALL" or x["bill_month"] == m_filter), 2),
+            "total_paid_amount": round(sum(x["total_paid_amount"] for x in monthly_summary if m_filter == "ALL" or x["bill_month"] == m_filter), 2),
+            "total_pending_amount": round(sum(x["total_amount_payable"] - x["amount_paid"] for x in billed_payment_not_done), 2),
+        },
+    }

@@ -87,7 +87,7 @@ export const BillReconciliationView: React.FC = () => {
 
   const [candidates, setCandidates] = useState<CandidateResult[]>([]);
 
-  const [candidateFilter, setCandidateFilter] = useState<'ALL' | 'VERIFIED' | 'REVIEW' | 'DUPLICATE_REJECTED' | 'FAILED'>('ALL');
+  const [candidateFilter, setCandidateFilter] = useState<'ALL' | 'VERIFIED' | 'REVIEW' | 'DUPLICATE_REJECTED' | 'BLOCKED_NON_MASTER' | 'FAILED'>('ALL');
 
   const [expandedCandidateIndices, setExpandedCandidateIndices] = useState<Set<number>>(new Set());
 
@@ -1138,11 +1138,11 @@ export const BillReconciliationView: React.FC = () => {
 
                 <div className="p-3.5 rounded-2xl bg-slate-900 border border-rose-900/40 bg-rose-950/10">
 
-                  <span className="text-[11px] text-rose-400 font-semibold">Duplicates Rejected</span>
+                  <span className="text-[11px] text-rose-400 font-semibold">Rejected / Blocked</span>
 
                   <div className="text-xl font-bold text-rose-400">
 
-                    {candidates.filter((c) => c.result === 'DUPLICATE_REJECTED').length}
+                    {candidates.filter((c) => c.result === 'DUPLICATE_REJECTED' || c.result === 'BLOCKED_NON_MASTER').length}
 
                   </div>
 
@@ -1206,9 +1206,9 @@ export const BillReconciliationView: React.FC = () => {
 
                   {/* Filter Pills */}
 
-                  <div className="flex items-center gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800 text-xs">
 
-                    {(['ALL', 'VERIFIED', 'REVIEW', 'DUPLICATE_REJECTED'] as const).map((f) => (
+                    {(['ALL', 'VERIFIED', 'REVIEW', 'DUPLICATE_REJECTED', 'BLOCKED_NON_MASTER'] as const).map((f) => (
 
                       <button
 
@@ -1240,7 +1240,11 @@ export const BillReconciliationView: React.FC = () => {
 
                           ? `Review (${candidates.filter((c) => c.result === 'REVIEW').length})`
 
-                          : `Rejected (${candidates.filter((c) => c.result === 'DUPLICATE_REJECTED').length})`}
+                          : f === 'BLOCKED_NON_MASTER'
+
+                          ? `Non-60 Blocked (${candidates.filter((c) => c.result === 'BLOCKED_NON_MASTER').length})`
+
+                          : `Duplicates (${candidates.filter((c) => c.result === 'DUPLICATE_REJECTED').length})`}
 
                       </button>
 
@@ -1302,7 +1306,7 @@ export const BillReconciliationView: React.FC = () => {
 
                                 className={`hover:bg-slate-800/40 cursor-pointer transition ${
 
-                                  cand.result === 'DUPLICATE_REJECTED' ? 'bg-rose-950/10' : ''
+                                  cand.result === 'DUPLICATE_REJECTED' || cand.result === 'BLOCKED_NON_MASTER' ? 'bg-rose-950/10' : ''
 
                                 } ${isExpanded ? 'bg-slate-800/50' : ''}`}
 
@@ -1356,7 +1360,7 @@ export const BillReconciliationView: React.FC = () => {
 
                                         ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
 
-                                        : cand.result === 'DUPLICATE_REJECTED'
+                                        : cand.result === 'DUPLICATE_REJECTED' || cand.result === 'BLOCKED_NON_MASTER'
 
                                         ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
 
@@ -1366,13 +1370,13 @@ export const BillReconciliationView: React.FC = () => {
 
                                   >
 
-                                    {cand.result === 'DUPLICATE_REJECTED' && <Ban className="w-3 h-3 text-rose-400" />}
+                                    {(cand.result === 'DUPLICATE_REJECTED' || cand.result === 'BLOCKED_NON_MASTER') && <Ban className="w-3 h-3 text-rose-400" />}
 
                                     {cand.result === 'VERIFIED' && <CheckCircle2 className="w-3 h-3 text-emerald-400" />}
 
                                     {cand.result === 'REVIEW' && <AlertCircle className="w-3 h-3 text-amber-400" />}
 
-                                    {cand.result}
+                                    {cand.result === 'BLOCKED_NON_MASTER' ? 'BLOCKED (NON-60)' : cand.result}
 
                                   </span>
 

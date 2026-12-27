@@ -28,6 +28,9 @@ from core.db_sync import (
     get_month_wise_bill_clearance_summary,
     get_unbilled_consumers_for_month,
     get_billed_unpaid_consumers,
+    compute_consumer_60_audit_report,
+    delete_non_master_consumer_record,
+    invalidate_db_caches,
 )
 from backend.services.bill_analytics_service import _clean_records
 
@@ -527,3 +530,360 @@ def download_month_wise_csv():
     csv_bytes = _sanitize_df_for_export(summary_df).to_csv(index=False).encode("utf-8")
     headers = {"Content-Disposition": 'attachment; filename="SRTPL_Month_Wise_Clearance_Summary.csv"'}
     return Response(content=csv_bytes, media_type="text/csv", headers=headers)
+
+
+# ---------------------------------------------------------------------------
+# 60 AUTHORITATIVE CONSUMERS AUDIT + EXCEL EXPORT + OUT-OF-60 DB CLEANUP
+# ---------------------------------------------------------------------------
+
+class NonMasterDeleteItem(BaseModel):
+    source_table: str
+    record_key: str
+    key_column: str | None = None
+
+
+class NonMasterDeletePayload(NonMasterDeleteItem):
+    reason: str = "Deleted non-60-master consumer record by Admin"
+    actor: str = "Admin"
+
+
+class NonMasterBulkDeletePayload(BaseModel):
+    records: list[NonMasterDeleteItem]
+    reason: str = "Bulk deleted non-60-master consumer records by Admin"
+    actor: str = "Admin"
+
+
+@router.get("/consumer-60-audit")
+def get_consumer_60_audit(
+    bill_month: str = "ALL",
+    toll_plaza: str = "ALL",
+    bill_type: str = "ALL",
+    include_partial: bool = False,
+):
+    """Return audit report strictly scoped to the 60 authorized consumers plus out-of-60 DB cleanup queue."""
+    report = compute_consumer_60_audit_report(
+        bill_month=bill_month,
+        toll_plaza=toll_plaza,
+        bill_type=bill_type,
+        include_partial=include_partial,
+    )
+    for key in (
+        "monthly_summary",
+        "billed_payment_not_done",
+        "bill_generation_pending",
+        "billed_and_paid",
+        "billed_partial",
+        "consumer_60_matrix",
+        "non_master_records",
+    ):
+        report[key] = _clean_records(pd.DataFrame(report.get(key) or []))
+    return report
+
+
+@router.post("/non-master-records/delete")
+def delete_single_non_master_record(payload: NonMasterDeletePayload):
+    """Delete one out-of-60-consumer record from Supabase and store permanent audit snapshot."""
+    res = delete_non_master_consumer_record(
+        source_table=payload.source_table,
+        record_key=payload.record_key,
+        key_column=payload.key_column,
+        reason=payload.reason,
+        actor=payload.actor,
+    )
+    if res.get("status") != "SUCCESS":
+        raise HTTPException(status_code=400, detail=res.get("message") or "Failed to delete non-master record.")
+    return res
+
+
+@router.post("/non-master-records/bulk-delete")
+def bulk_delete_non_master_records(payload: NonMasterBulkDeletePayload):
+    """Bulk-delete selected out-of-60-consumer records from Supabase cleanly."""
+    if not payload.records:
+        raise HTTPException(status_code=400, detail="No records specified for deletion.")
+    results = []
+    errors = []
+    deleted_total = 0
+    for item in payload.records:
+        res = delete_non_master_consumer_record(
+            source_table=item.source_table,
+            record_key=item.record_key,
+            key_column=item.key_column,
+            reason=payload.reason,
+            actor=payload.actor,
+        )
+        results.append(res)
+        if res.get("status") == "SUCCESS":
+            deleted_total += int(res.get("deleted_count") or 1)
+        else:
+            errors.append(res.get("message") or f"Failed {item.source_table}:{item.record_key}")
+    invalidate_db_caches("bills", "receipts", "review_queue")
+    return {
+        "status": "PARTIAL" if errors and deleted_total > 0 else ("ERROR" if errors else "SUCCESS"),
+        "deleted_count": deleted_total,
+        "errors": errors,
+        "results": results,
+    }
+
+
+def _write_audit_sheet(
+    wb: openpyxl.Workbook,
+    sheet_title: str,
+    banner_title: str,
+    columns: list[tuple[str, str]],
+    rows: list[dict[str, Any]],
+    money_keys: set[str] | None = None,
+    count_keys: set[str] | None = None,
+    banner_note: str = "",
+) -> None:
+    """Create a styled openpyxl audit worksheet with formula neutralization and totals."""
+    ws = wb.create_sheet(title=sheet_title[:31])
+    money_keys = money_keys or set()
+    count_keys = count_keys or set()
+    ncols = max(1, len(columns))
+
+    banner_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    total_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    thin_border = Border(
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+        top=Side(style="thin", color="CBD5E1"),
+        bottom=Side(style="thin", color="CBD5E1"),
+    )
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncols)
+    b_cell = ws.cell(row=1, column=1, value=_neutralize_spreadsheet_cell(f"SRTPL Audit · {banner_title}  |  Records: {len(rows)}{f'  |  {banner_note}' if banner_note else ''}"))
+    b_cell.fill = banner_fill
+    b_cell.font = Font(name="Calibri", size=12, bold=True, color="FFFFFF")
+    b_cell.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[1].height = 28
+
+    for c_idx, (_key, label) in enumerate(columns, start=1):
+        h_cell = ws.cell(row=2, column=c_idx, value=label)
+        h_cell.fill = header_fill
+        h_cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        h_cell.alignment = Alignment(horizontal="center" if _key in money_keys or _key in count_keys else "left", vertical="center", wrap_text=True)
+        h_cell.border = thin_border
+    ws.row_dimensions[2].height = 24
+
+    for r_offset, row in enumerate(rows):
+        r_idx = 3 + r_offset
+        for c_idx, (key, _label) in enumerate(columns, start=1):
+            raw_val = row.get(key, "")
+            val = _neutralize_spreadsheet_cell(raw_val) if isinstance(raw_val, str) else raw_val
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.border = thin_border
+            cell.font = Font(name="Calibri", size=10, color="0F172A")
+            if r_offset % 2 == 1:
+                cell.fill = zebra_fill
+            if key in money_keys and isinstance(val, (int, float)):
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif key in count_keys and isinstance(val, (int, float)):
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    if rows and (money_keys or count_keys):
+        tot_r = 3 + len(rows)
+        for c_idx, (key, _label) in enumerate(columns, start=1):
+            t_cell = ws.cell(row=tot_r, column=c_idx)
+            t_cell.fill = total_fill
+            t_cell.border = thin_border
+            t_cell.font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+            if c_idx == 1:
+                t_cell.value = f"TOTAL ({len(rows)} rows)"
+            elif key in money_keys:
+                t_cell.value = round(sum(float(r.get(key) or 0.0) for r in rows), 2)
+                t_cell.number_format = "#,##0.00"
+                t_cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif key in count_keys:
+                t_cell.value = int(sum(int(r.get(key) or 0) for r in rows))
+                t_cell.number_format = "#,##0"
+                t_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+    ws.freeze_panes = "A3"
+    ws.auto_filter.ref = f"A2:{get_column_letter(ncols)}{max(2, 2 + len(rows))}"
+    for c_idx, (key, label) in enumerate(columns, start=1):
+        max_len = len(label)
+        for r in rows[:250]:
+            max_len = max(max_len, len(str(r.get(key, "") or "")))
+        ws.column_dimensions[get_column_letter(c_idx)].width = min(42, max(12, max_len + 4))
+
+
+@router.get("/consumer-60-audit-excel")
+def download_consumer_60_audit_excel(
+    bill_month: str = "ALL",
+    toll_plaza: str = "ALL",
+    bill_type: str = "ALL",
+    include_partial: bool = False,
+):
+    """Download multi-sheet Excel audit workbook covering all 60 authorized consumers and non-60 blocks."""
+    audit = compute_consumer_60_audit_report(
+        bill_month=bill_month,
+        toll_plaza=toll_plaza,
+        bill_type=bill_type,
+        include_partial=include_partial,
+    )
+    wb = openpyxl.Workbook()
+    # Remove default empty sheet cleanly after building audit sheets
+    default_ws = wb.active
+
+    scope_note = f"Scope: {audit['filtered_master_total']}/{audit['master_total']} Consumers | Month: {audit['selected_month']} | Matrix Month: {audit['matrix_month'] or 'N/A'}"
+
+    _write_audit_sheet(
+        wb,
+        "1_Month_Summary_60",
+        "Month-Wise 60 Consumer Summary (Billed, Paid, Unpaid & Pending)",
+        [
+            ("bill_month", "Bill Month"),
+            ("target_consumers", "Target 60 Scope"),
+            ("billed_total_consumers", "Billed Count"),
+            ("billed_and_paid_count", "Billed & Paid Count"),
+            ("billed_payment_pending_count", "Billed · Pay Pending Count"),
+            ("billed_partial_count", "Partial Paid Count"),
+            ("bill_generation_pending_count", "Bill Gen Pending Count"),
+            ("extra_non_master_bills_count", "Non-60 Excluded Bills"),
+            ("total_billed_amount", "Total Billed (₹)"),
+            ("total_paid_amount", "Total Paid (₹)"),
+            ("total_outstanding_amount", "Outstanding (₹)"),
+            ("generation_pct", "Generation %"),
+            ("clearance_pct", "Clearance %"),
+        ],
+        audit.get("monthly_summary") or [],
+        money_keys={"total_billed_amount", "total_paid_amount", "total_outstanding_amount"},
+        count_keys={"billed_total_consumers", "billed_and_paid_count", "billed_payment_pending_count", "billed_partial_count", "bill_generation_pending_count", "extra_non_master_bills_count"},
+        banner_note=scope_note,
+    )
+
+    _write_audit_sheet(
+        wb,
+        "2_Billed_Pay_Pending",
+        "1. Billed Done · Payment NOT Done (Consumer-Wise)",
+        [
+            ("consumer_account_no", "Consumer A/C No."),
+            ("bill_month", "Bill Month"),
+            ("bill_number", "Bill Number"),
+            ("toll_plaza_id", "Toll Plaza"),
+            ("bill_type", "Type (HT/LT)"),
+            ("consumer_scope", "Scope"),
+            ("asset_code", "Asset Code"),
+            ("location", "Location"),
+            ("bill_issue_date", "Issue Date"),
+            ("due_date", "Due Date"),
+            ("total_amount_payable", "Billed Amount (₹)"),
+            ("amount_paid", "Paid Amount (₹)"),
+            ("outstanding_balance", "Outstanding Balance (₹)"),
+            ("payment_status", "Status"),
+        ],
+        audit.get("billed_payment_not_done") or [],
+        money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
+        banner_note=scope_note,
+    )
+
+    _write_audit_sheet(
+        wb,
+        "3_Bill_Gen_Pending",
+        f"2. Bill Generation Pending ({audit['matrix_month'] or 'Latest Cycle'})",
+        [
+            ("consumer_account_no", "Consumer A/C No."),
+            ("bill_month", "Audit Month"),
+            ("toll_plaza_id", "Toll Plaza"),
+            ("bill_type", "Type (HT/LT)"),
+            ("consumer_scope", "Scope"),
+            ("asset_code", "Asset Code"),
+            ("location", "Location"),
+            ("division_name", "Division"),
+            ("sanctioned_load_kw", "Sanctioned Load (kW)"),
+            ("audit_status", "Audit Status"),
+        ],
+        audit.get("bill_generation_pending") or [],
+        banner_note=scope_note,
+    )
+
+    _write_audit_sheet(
+        wb,
+        "4_Billed_And_Paid",
+        f"3. Billed & Payment Done (Count: {len(audit.get('billed_and_paid') or [])})",
+        [
+            ("consumer_account_no", "Consumer A/C No."),
+            ("bill_month", "Bill Month"),
+            ("bill_number", "Bill Number"),
+            ("receipt_no", "Receipt No."),
+            ("toll_plaza_id", "Toll Plaza"),
+            ("bill_type", "Type (HT/LT)"),
+            ("consumer_scope", "Scope"),
+            ("asset_code", "Asset Code"),
+            ("location", "Location"),
+            ("collections_date", "Collection Date"),
+            ("payment_type", "Payment Mode"),
+            ("total_amount_payable", "Billed Amount (₹)"),
+            ("amount_paid", "Paid Amount (₹)"),
+            ("outstanding_balance", "Balance (₹)"),
+            ("payment_status", "Status"),
+        ],
+        audit.get("billed_and_paid") or [],
+        money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
+        banner_note=scope_note,
+    )
+
+    _write_audit_sheet(
+        wb,
+        "5_All_60_Matrix",
+        f"Full {audit['filtered_master_total']}-Consumer Matrix ({audit['matrix_month'] or 'Latest Cycle'})",
+        [
+            ("consumer_account_no", "Consumer A/C No."),
+            ("bill_month", "Audit Month"),
+            ("toll_plaza_id", "Toll Plaza"),
+            ("bill_type", "Type (HT/LT)"),
+            ("consumer_scope", "Scope"),
+            ("asset_code", "Asset Code"),
+            ("location", "Location"),
+            ("bill_number", "Bill Number"),
+            ("receipt_no", "Receipt No."),
+            ("total_amount_payable", "Billed (₹)"),
+            ("amount_paid", "Paid (₹)"),
+            ("outstanding_balance", "Outstanding (₹)"),
+            ("audit_status", "Audit Status"),
+        ],
+        audit.get("consumer_60_matrix") or [],
+        money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
+        banner_note=scope_note,
+    )
+
+    _write_audit_sheet(
+        wb,
+        "6_Non_60_Blocked_DB",
+        "4. Out-of-60 Consumer Records Detected in Database (Admin Cleanup)",
+        [
+            ("source_table", "Database Table"),
+            ("key_column", "Key Column"),
+            ("record_key", "Record Key"),
+            ("document_no", "Bill / Receipt No."),
+            ("consumer_account_no", "Consumer A/C No."),
+            ("bill_month", "Bill Month"),
+            ("amount", "Amount (₹)"),
+            ("source_filename", "Source File"),
+            ("created_at", "Created At"),
+            ("reason", "Block Reason"),
+        ],
+        audit.get("non_master_records") or [],
+        money_keys={"amount"},
+        banner_note="Non-60 rows are excluded from 60-consumer counts & blocked on new uploads/CRUD",
+    )
+
+    if default_ws is not None and len(wb.sheetnames) > 1:
+        wb.remove(default_ws)
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    safe_mo = _safe_filename(bill_month, "ALL")
+    headers = {"Content-Disposition": f'attachment; filename="SRTPL_60_Consumer_Audit_{safe_mo}.xlsx"'}
+    return Response(
+        content=out.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=headers,
+    )
