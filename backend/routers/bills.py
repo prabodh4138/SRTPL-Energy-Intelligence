@@ -37,9 +37,14 @@ from core.db_sync import (
     get_official_bill_register,
     get_bill_review_queue,
     save_to_review_queue,
+    update_review_candidate,
     verify_and_post_bill,
     void_posted_bill,
     delete_held_draft,
+    _CORRECTION_TO_RAW_ALIASES,
+    _merge_review_candidate_with_corrections,
+    _pick_defined,
+    _safe_norm_month,
     save_energy_bill,
     update_energy_bill,
     delete_energy_bill,
@@ -71,6 +76,7 @@ class AllocateReceiptPayload(BaseModel):
 
 class ReviewResolutionPayload(BaseModel):
     corrections: dict[str, Any] | None = None
+    model_config = {"extra": "allow"}
 
 
 class RejectCandidatePayload(BaseModel):
@@ -332,7 +338,7 @@ def _process_candidate(
 
             if b_basis in ["AVERAGE", "PROVISIONAL"]:
                 clean_payload = {k: v for k, v in bill_dict.items() if not isinstance(v, (bytes, bytearray))}
-                save_to_review_queue({
+                rev_res = save_to_review_queue({
                     "bill_number": b_no,
                     "consumer_account_no": ac_no,
                     "bill_month": b_mo,
@@ -349,6 +355,7 @@ def _process_candidate(
                     "kind": "Bill",
                     "consumer": ac_no,
                     "month": b_mo,
+                    "candidate_id": rev_res.get("candidate_id"),
                     "detail": f"{b_basis} · {b_no} Held in Review Queue",
                     "amount": amt,
                     "result": "REVIEW",
@@ -357,7 +364,7 @@ def _process_candidate(
             elif not v_res.get("is_valid", False) and v_res.get("audit_status") != "VERIFIED ✓":
                 mismatch_reason = v_res.get("mismatch_reason") or "Formula calculation mismatch"
                 clean_payload = {k: v for k, v in bill_dict.items() if not isinstance(v, (bytes, bytearray))}
-                save_to_review_queue({
+                rev_res = save_to_review_queue({
                     "bill_number": b_no,
                     "consumer_account_no": ac_no,
                     "bill_month": b_mo,
@@ -374,6 +381,7 @@ def _process_candidate(
                     "kind": "Bill",
                     "consumer": ac_no,
                     "month": b_mo,
+                    "candidate_id": rev_res.get("candidate_id"),
                     "detail": f"MISMATCH · {b_no} Held in Review Queue",
                     "amount": amt,
                     "result": "REVIEW",
@@ -573,17 +581,105 @@ def get_register(toll_plaza: str = "ALL", bill_month: str = "ALL", bill_type: st
     return {"count": len(reg_df), "bills": _clean_records(reg_df)}
 
 
+def _extract_review_corrections(payload: ReviewResolutionPayload | None) -> dict[str, Any] | None:
+    if payload is None:
+        return None
+    if payload.corrections is not None:
+        return dict(payload.corrections)
+    extras = getattr(payload, "model_extra", None) or {}
+    return dict(extras) if extras else None
+
+
+def _enrich_review_item_for_api(row: dict[str, Any]) -> dict[str, Any]:
+    """Flatten raw_payload fields onto each review item so the admin Edit modal prefills every charge, slab, and audit delta."""
+    merged, v_res = _merge_review_candidate_with_corrections(row, corrections=None, recalculate=True)
+    numeric_keys = {
+        "sanctioned_load_kw", "security_deposit", "md", "md_kw", "md_kva",
+        "cuml_md_kw", "cuml_md_kva", "slab_normal_kwh", "slab_peak_kwh", "slab_solar_kwh",
+        "total_billed_kwh", "units", "energy_charges", "demand_charge", "tod_incentive",
+        "tod_surcharge", "electricity_charges", "electricity_duty", "meter_rent",
+        "customer_service_charge", "ebill_rebate", "dps_rs", "current_total", "prompt_rebate",
+        "net_payable_amount_before_rbt_dt_rs", "net_payable_amount_after_rbt_dt_rs",
+        "total_amount_payable", "amount",
+        "cal_energy_charges", "diff_energy_charges",
+        "cal_electricity_charges", "diff_electricity_charges",
+        "cal_current_total", "diff_current_total",
+    }
+    text_keys = {
+        "bill_number", "consumer_account_no", "toll_plaza_id", "bill_type", "consumer_scope",
+        "bill_month", "bill_period", "bill_days", "bill_basis", "bill_issue_date", "due_date",
+        "rebate_date", "tariff_category", "tariff_type", "division", "sub_division", "section",
+        "meter_sl_no", "contract_demand", "source_filename", "verification_status",
+        "edited_by", "edit_notes",
+    }
+
+    enriched = dict(row)
+    for k in text_keys:
+        val = _pick_defined(merged, k, *_CORRECTION_TO_RAW_ALIASES.get(k, ()))
+        if val is not None:
+            enriched[k] = _safe_norm_month(val) if k == "bill_month" else str(val)
+    for k in numeric_keys:
+        val = _pick_defined(merged, k, *_CORRECTION_TO_RAW_ALIASES.get(k, ()))
+        if val is not None:
+            enriched[k] = round(_clean_kpi_num(val), 2)
+        elif k in v_res:
+            enriched[k] = round(_clean_kpi_num(v_res.get(k)), 2)
+        else:
+            enriched.setdefault(k, 0.0)
+
+    if enriched.get("total_amount_payable", 0.0) == 0.0 and enriched.get("amount", 0.0) > 0.0:
+        enriched["total_amount_payable"] = enriched["amount"]
+    if enriched.get("net_payable_amount_before_rbt_dt_rs", 0.0) == 0.0:
+        enriched["net_payable_amount_before_rbt_dt_rs"] = enriched.get("total_amount_payable", 0.0)
+    if enriched.get("net_payable_amount_after_rbt_dt_rs", 0.0) == 0.0:
+        reb = enriched.get("prompt_rebate", 0.0)
+        bef = enriched.get("net_payable_amount_before_rbt_dt_rs", 0.0)
+        enriched["net_payable_amount_after_rbt_dt_rs"] = round(max(0.0, bef - reb) if reb > 0 else bef, 2)
+
+    enriched["audit_status"] = v_res.get("audit_status") or enriched.get("verification_status") or "AUDIT REQUIRED ⚠️"
+    enriched["mismatch_reason"] = v_res.get("mismatch_reason") or enriched.get("exception_reason") or ""
+    enriched["tariff_rules"] = v_res.get("tariff_rules") or ""
+    enriched["slab_details"] = v_res.get("slab_details") or []
+    enriched["formula_energy_charges"] = v_res.get("formula_energy_charges") or ""
+    enriched["formula_electricity_charges"] = v_res.get("formula_electricity_charges") or ""
+    enriched["formula_current_total"] = v_res.get("formula_current_total") or ""
+    enriched["is_edited"] = bool(merged.get("is_edited", row.get("is_edited", False)))
+
+    # Keep raw_payload clean without verbose raw OCR text in API list response
+    raw_p = merged.get("raw_payload")
+    if isinstance(raw_p, dict):
+        enriched["raw_payload"] = {k: v for k, v in raw_p.items() if k != "raw_text"}
+
+    return enriched
+
+
 @router.get("/review-queue")
 def get_review_queue():
     q_df = get_bill_review_queue()
     if q_df.empty:
         return {"count": 0, "items": []}
-    return {"count": len(q_df), "items": _clean_records(q_df)}
+    raw_items = _clean_records(q_df)
+    enriched_items = [_enrich_review_item_for_api(r) for r in raw_items]
+    return {"count": len(enriched_items), "items": enriched_items}
+
+
+@router.put("/review-queue/{candidate_id}")
+def update_review_queue_candidate(candidate_id: str, payload: ReviewResolutionPayload):
+    corrections = _extract_review_corrections(payload) or {}
+    res = update_review_candidate(candidate_id, corrections)
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=res.get("message") or "Failed to update held candidate.")
+    if res.get("candidate"):
+        res["candidate"] = _enrich_review_item_for_api(res["candidate"])
+    return res
 
 
 @router.post("/review-queue/{candidate_id}/verify-and-post")
-def post_review_candidate(candidate_id: str, payload: ReviewResolutionPayload):
-    res = verify_and_post_bill(candidate_id, payload.corrections)
+def post_review_candidate(candidate_id: str, payload: ReviewResolutionPayload | None = None):
+    corrections = _extract_review_corrections(payload)
+    res = verify_and_post_bill(candidate_id, corrections)
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=res.get("message") or "Failed to verify and post held candidate.")
     return res
 
 

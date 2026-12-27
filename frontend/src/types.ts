@@ -33,6 +33,7 @@ export interface CandidateResult {
   result: 'VERIFIED' | 'REVIEW' | 'FAILED' | 'EXTRACTED' | 'DUPLICATE_REJECTED';
   payload: Record<string, any>;
   identifier?: string;
+  candidate_id?: string;
   is_receipt?: boolean;
 }
 
@@ -72,6 +73,13 @@ export interface ReviewQueueItem {
   exception_reason: string;
   hold_reason_code: string;
   status: string;
+  toll_plaza_id?: string;
+  bill_type?: string;
+  consumer_scope?: string;
+  units?: number;
+  source_filename?: string;
+  raw_payload?: Record<string, any>;
+  [key: string]: any;
 }
 
 export interface ReceiptItem {

@@ -213,3 +213,185 @@ def test_live_bill_analytics_and_preserved_endpoints():
     for endpoint in ["/api/dashboard/summary", "/api/bills/register", "/api/bills/receipts", "/api/reports/summary", "/api/consumers/"]:
         resp = client.get(endpoint)
         assert resp.status_code == 200
+
+
+def test_save_to_review_queue_generates_valid_uuid():
+    """Review queue persistence must generate valid UUIDv4 keys for Postgres `uuid` primary key."""
+    import uuid
+    from core import db_sync
+
+    mock_supa = MagicMock()
+    mock_supa.table.return_value.upsert.return_value.execute.return_value = MagicMock(data=[])
+
+    with patch.object(db_sync, "get_supabase_client", return_value=mock_supa), \
+         patch.object(db_sync, "log_audit_event"):
+        res = db_sync.save_to_review_queue({
+            "bill_number": "REV-UUID-TEST-1",
+            "consumer_account_no": "416000000110",
+            "bill_month": "08/2026",
+            "bill_basis": "ACTUAL",
+            "amount": 5000.0,
+            "exception_reason": "Formula mismatch",
+        }, prevent_duplicates=False)
+
+    cid = res["candidate_id"]
+    try:
+        assert res["status"] == "SUCCESS"
+        assert str(uuid.UUID(cid)) == cid
+    finally:
+        db_sync._IN_MEMORY_REVIEW_QUEUE.pop(cid, None)
+
+
+def test_review_queue_edit_recalculate_and_post_mocked():
+    """Verify Admin can edit held bill charges/units/metadata, recalculate, and post cleanly without stale raw_payload or zero overrides."""
+    import uuid
+    import pandas as pd
+    from core import db_sync
+
+    client = TestClient(app)
+    cid = str(uuid.uuid4())
+    captured_saved: list[dict] = []
+
+    held_row = {
+        "candidate_id": cid,
+        "bill_number": "HOLD-ERR-901",
+        "consumer_account_no": "416000000110",
+        "toll_plaza_id": "TP01",
+        "bill_type": "LT",
+        "bill_month": "08/2026",
+        "bill_basis": "ACTUAL",
+        "amount": 9999.0,
+        "units": 1000.0,
+        "exception_reason": "Calculation mismatch: Energy charges wrong",
+        "hold_reason_code": "ARITHMETIC_MISMATCH",
+        "status": "REVIEW",
+        "source_filename": "bad_ocr_bill.pdf",
+        "raw_payload": {
+            "Bill Number": "HOLD-ERR-901",
+            "Consumer A/c No.": "416000000110",
+            "Bill Month": "08/2026",
+            "Bill Basis": "ACTUAL",
+            "Tariff Category": "PUBLIC LIGHT",
+            "Slab Normal - KWH": 1000.0,
+            "a. Energy Charges": 9999.0,
+            "Demand Charge / MMFC": 30.0,
+            "Electricity Charge (i)": 9999.0,
+            "Electricity Duty (j)": 249.2,
+            "Current Total (o)": 9999.0,
+            "Net Payable Amount Before Rbt. Dt.(Rs.)": 9999.0,
+            "Audit Verdict": "AUDIT REQUIRED ⚠️",
+            "raw_text": "Slab 1 - KWH 100@5.90 590.00",
+        },
+    }
+
+    db_sync._IN_MEMORY_REVIEW_QUEUE[cid] = dict(held_row)
+
+    def _fake_save_energy_bill(raw_bill, verifier_result=None, prevent_duplicates=True):
+        formatted = db_sync.format_bill_for_db(raw_bill, verifier_result)
+        captured_saved.append(formatted)
+        return {"status": "SUCCESS", "cloud_saved": True, "bill_number": formatted["bill_number"], "payload": formatted}
+
+    try:
+        with patch.object(db_sync, "get_supabase_client", return_value=None), \
+             patch.object(db_sync, "get_all_energy_bills", return_value=pd.DataFrame()), \
+             patch.object(db_sync, "get_all_provisional_energy_bills", return_value=pd.DataFrame()), \
+             patch.object(db_sync, "save_energy_bill", side_effect=_fake_save_energy_bill), \
+             patch.object(db_sync, "log_audit_event"):
+
+            # 1. GET /api/bills/review-queue flattens calculation fields for the edit UI
+            r_list = client.get("/api/bills/review-queue")
+            assert r_list.status_code == 200
+            items = [x for x in r_list.json()["items"] if x["candidate_id"] == cid]
+            assert len(items) == 1
+            assert items[0]["energy_charges"] == 9999.0
+            assert items[0]["demand_charge"] == 30.0
+
+            # 2. PUT /api/bills/review-queue/{cid} saves edits while keeping candidate in Review Queue
+            r_put = client.put(f"/api/bills/review-queue/{cid}", json={
+                "corrections": {
+                    "slab_normal_kwh": 1000.0,
+                    "energy_charges": 6200.0,
+                    "demand_charge": 30.0,
+                    "electricity_charges": 6230.0,
+                    "electricity_duty": 249.2,
+                    "meter_rent": 0.0,
+                    "customer_service_charge": 0.0,
+                    "current_total": 6479.2,
+                    "total_amount_payable": 6479.2,
+                    "bill_month": "Aug 2026",
+                    "edit_notes": "Corrected OCR energy charge",
+                }
+            })
+            assert r_put.status_code == 200
+            upd = r_put.json()["candidate"]
+            assert upd["bill_month"] == "08/2026"
+            assert upd["energy_charges"] == 6200.0
+            assert upd["amount"] == 6479.2
+            assert upd["diff_energy_charges"] == 0.0
+            assert upd["diff_current_total"] == 0.0
+            assert cid in db_sync._IN_MEMORY_REVIEW_QUEUE
+
+            # 3. POST /api/bills/review-queue/{cid}/verify-and-post with explicit 0.0 demand_charge & updated payable
+            r_post = client.post(f"/api/bills/review-queue/{cid}/verify-and-post", json={
+                "corrections": {
+                    "demand_charge": 0.0,
+                    "electricity_charges": 6200.0,
+                    "current_total": 6449.2,
+                    "total_amount_payable": 6449.2,
+                    "net_payable_amount_before_rbt_dt_rs": 6449.2,
+                    "edit_notes": "Removed MMFC and verified against PDF",
+                }
+            })
+            assert r_post.status_code == 200
+            assert r_post.json()["status"] == "SUCCESS"
+            assert r_post.json()["is_edited"] is True
+            assert len(captured_saved) == 1
+
+            saved_bill = captured_saved[0]
+            assert saved_bill["bill_number"] == "HOLD-ERR-901"
+            assert saved_bill["bill_month"] == "08/2026"
+            assert saved_bill["energy_charges"] == 6200.0
+            assert saved_bill["demand_charge"] == 0.0
+            assert saved_bill["total_amount_payable"] == 6449.2
+            assert saved_bill["verification_status"] == "CORRECTED"
+            assert saved_bill["is_edited"] is True
+            assert cid not in db_sync._IN_MEMORY_REVIEW_QUEUE
+    finally:
+        db_sync._IN_MEMORY_REVIEW_QUEUE.pop(cid, None)
+
+
+def test_review_queue_post_failure_returns_400_and_keeps_held_draft():
+    """If duplicate rejection or DB save fails during Verify & Post, return HTTP 400 and do not delete the held draft."""
+    import uuid
+    import pandas as pd
+    from core import db_sync
+
+    client = TestClient(app)
+    cid = str(uuid.uuid4())
+    db_sync._IN_MEMORY_REVIEW_QUEUE[cid] = {
+        "candidate_id": cid,
+        "bill_number": "HOLD-DUP-777",
+        "consumer_account_no": "416000000110",
+        "bill_month": "08/2026",
+        "bill_basis": "ACTUAL",
+        "amount": 5000.0,
+        "status": "REVIEW",
+    }
+
+    try:
+        existing_df = pd.DataFrame([{
+            "bill_number": "HOLD-DUP-777",
+            "consumer_account_no": "416000000110",
+            "bill_month": "2026/08",
+            "bill_basis": "ACTUAL",
+            "is_voided": False,
+        }])
+        with patch.object(db_sync, "get_supabase_client", return_value=None), \
+             patch.object(db_sync, "get_all_energy_bills", return_value=existing_df), \
+             patch.object(db_sync, "log_audit_event"):
+            r_err = client.post(f"/api/bills/review-queue/{cid}/verify-and-post", json={"corrections": {}})
+            assert r_err.status_code == 400
+            assert "already registered" in r_err.json()["detail"].lower()
+            assert cid in db_sync._IN_MEMORY_REVIEW_QUEUE
+    finally:
+        db_sync._IN_MEMORY_REVIEW_QUEUE.pop(cid, None)

@@ -12,11 +12,17 @@ from __future__ import annotations
 
 
 
+import json
+
+import math
+
 import threading
 
 import time
 
 import unittest.mock as _umock
+
+import uuid
 
 from concurrent.futures import ThreadPoolExecutor
 
@@ -2591,23 +2597,50 @@ def _num(v: Any) -> float:
 
 
 
+def _pick_defined(d: dict[str, Any], *keys: str) -> Any:
+    """Return the first value in `d` whose key exists with a non-None, non-blank, non-NaN value (preserving 0 / 0.0)."""
+    for k in keys:
+        if k in d:
+            v = d[k]
+            if v is None:
+                continue
+            if isinstance(v, float) and math.isnan(v):
+                continue
+            if isinstance(v, str) and v.strip() == "":
+                continue
+            return v
+    return None
+
+
+def _pick_bill_val(raw_bill: dict[str, Any], is_edited: bool, snake_keys: tuple[str, ...], title_keys: tuple[str, ...], *fallback_vals: Any) -> Any:
+    """Select bill field safely without discarding 0.0; prefer edited snake_case fields when is_edited=True."""
+    order = (snake_keys + title_keys) if is_edited else (title_keys + snake_keys)
+    found = _pick_defined(raw_bill, *order)
+    if found is not None:
+        return found
+    for fb in fallback_vals:
+        if fb is not None and not (isinstance(fb, float) and math.isnan(fb)):
+            return fb
+    return None
+
+
 def format_bill_for_db(raw_bill: dict[str, Any], verifier_result: dict[str, Any] | None = None) -> dict[str, Any]:
 
     """Converts raw extraction dictionary into clean typed payload for public.energy_bills."""
 
     v = verifier_result or {}
 
-    fname = raw_bill.get("Source PDF") or raw_bill.get("source_filename") or "Unknown_Bill.pdf"
+    is_edited = bool(raw_bill.get("is_edited", False))
 
-    bill_no = str(raw_bill.get("Bill Number") or raw_bill.get("bill_number") or "").strip()
+    fname = _pick_bill_val(raw_bill, is_edited, ("source_filename",), ("Source PDF",)) or "Unknown_Bill.pdf"
+
+    bill_no = str(_pick_bill_val(raw_bill, is_edited, ("bill_number",), ("Bill Number",)) or "").strip()
 
 
 
     status = (
 
-        raw_bill.get("Audit Verdict")
-
-        or raw_bill.get("verification_status")
+        _pick_bill_val(raw_bill, is_edited, ("verification_status",), ("Audit Verdict",))
 
         or v.get("audit_status")
 
@@ -2737,15 +2770,37 @@ def format_bill_for_db(raw_bill: dict[str, Any], verifier_result: dict[str, Any]
 
 
 
+    _mr_val = _num(_pick_bill_val(raw_bill, is_edited, ("meter_rent", "meter_rent_rs"), ("Meter Rent", "Meter Rent (k)", "Meter Rent (₹)")))
+    _cs_val = _num(_pick_bill_val(raw_bill, is_edited, ("customer_service_charge", "customer_service_charge_rs"), ("Customer Service Charge", "Customer Service", "Customer Service Charge (l)", "Customer Service (₹)")))
+    _before_rbt_val = _num(_pick_bill_val(
+        raw_bill,
+        is_edited,
+        ("net_payable_amount_before_rbt_dt_rs", "total_amount_payable", "net_before_rebate", "current_total"),
+        ("Net Payable Amount Before Rbt. Dt.(Rs.)", "Current Total (o)"),
+    ))
+    _after_rbt_val = _num(_pick_bill_val(
+        raw_bill,
+        is_edited,
+        ("net_payable_amount_after_rbt_dt_rs", "net_after_rebate"),
+        ("Net Payable Amount After Rbt. Dt.(Rs.)",),
+        v.get("cal_net_after_rebate"),
+    ))
+    _tot_pay_val = _num(_pick_bill_val(
+        raw_bill,
+        is_edited,
+        ("total_amount_payable", "net_payable_amount_before_rbt_dt_rs", "current_total"),
+        ("Net Payable Amount Before Rbt. Dt.(Rs.)", "Current Total (o)"),
+    ))
+
     return {
 
         "source_filename": fname,
 
         "consumer_account_no": ac_clean,
 
-        "consumer_id": str(raw_bill.get("Consumer ID") or raw_bill.get("consumer_id") or ""),
+        "consumer_id": str(_pick_bill_val(raw_bill, is_edited, ("consumer_id",), ("Consumer ID",)) or ""),
 
-        "old_consumer_no": str(raw_bill.get("Old Consumer No.") or raw_bill.get("old_consumer_no") or ""),
+        "old_consumer_no": str(_pick_bill_val(raw_bill, is_edited, ("old_consumer_no",), ("Old Consumer No.",)) or ""),
 
         "bill_number": bill_no,
 
@@ -2755,105 +2810,105 @@ def format_bill_for_db(raw_bill: dict[str, Any], verifier_result: dict[str, Any]
 
         "sanctioned_load_kw": load_val,
 
-        "bill_month": str(raw_bill.get("Bill Month") or raw_bill.get("bill_month") or ""),
+        "bill_month": str(_pick_bill_val(raw_bill, is_edited, ("bill_month",), ("Bill Month",)) or ""),
 
-        "bill_period": str(raw_bill.get("Bill Period") or raw_bill.get("bill_period") or ""),
+        "bill_period": str(_pick_bill_val(raw_bill, is_edited, ("bill_period",), ("Bill Period",)) or ""),
 
-        "bill_days": str(raw_bill.get("Bill Days/Months") or raw_bill.get("bill_days") or ""),
+        "bill_days": str(_pick_bill_val(raw_bill, is_edited, ("bill_days",), ("Bill Days/Months",)) or ""),
 
-        "bill_basis": str(raw_bill.get("Bill Basis") or raw_bill.get("bill_basis") or "ACTUAL").strip().upper(),
+        "bill_basis": str(_pick_bill_val(raw_bill, is_edited, ("bill_basis",), ("Bill Basis",)) or "ACTUAL").strip().upper(),
 
-        "audit_flag": str(raw_bill.get("Audit Flag") or raw_bill.get("audit_flag") or ""),
+        "audit_flag": str(_pick_bill_val(raw_bill, is_edited, ("audit_flag",), ("Audit Flag",)) or ""),
 
-        "bill_issue_date": str(raw_bill.get("Bill Issue Date") or raw_bill.get("bill_issue_date") or ""),
+        "bill_issue_date": str(_pick_bill_val(raw_bill, is_edited, ("bill_issue_date",), ("Bill Issue Date",)) or ""),
 
-        "due_date": str(raw_bill.get("Due Date") or raw_bill.get("due_date") or ""),
+        "due_date": str(_pick_bill_val(raw_bill, is_edited, ("due_date",), ("Due Date",)) or ""),
 
-        "rebate_date": str(raw_bill.get("Rebate Date") or raw_bill.get("rebate_date") or ""),
+        "rebate_date": str(_pick_bill_val(raw_bill, is_edited, ("rebate_date",), ("Rebate Date",)) or ""),
 
-        "tariff_category": str(raw_bill.get("Tariff Category") or raw_bill.get("tariff_category") or ("GENERAL PURPOSE >= 110 KVA" if is_ht else "PUBLIC LIGHT")),
+        "tariff_category": str(_pick_bill_val(raw_bill, is_edited, ("tariff_category",), ("Tariff Category",)) or ("GENERAL PURPOSE >= 110 KVA" if is_ht else "PUBLIC LIGHT")),
 
-        "tariff_type": str(raw_bill.get("Tariff Type") or v.get("tariff_type") or ""),
+        "tariff_type": str(_pick_bill_val(raw_bill, is_edited, ("tariff_type",), ("Tariff Type",), v.get("tariff_type")) or ""),
 
-        "division": str(raw_bill.get("Division") or raw_bill.get("division") or ""),
+        "division": str(_pick_bill_val(raw_bill, is_edited, ("division",), ("Division",)) or ""),
 
-        "sub_division": str(raw_bill.get("Sub-Division") or raw_bill.get("sub_division") or ""),
+        "sub_division": str(_pick_bill_val(raw_bill, is_edited, ("sub_division",), ("Sub-Division",)) or ""),
 
-        "section": str(raw_bill.get("Section") or raw_bill.get("section") or ""),
+        "section": str(_pick_bill_val(raw_bill, is_edited, ("section",), ("Section",)) or ""),
 
-        "meter_sl_no": str(raw_bill.get("Meter Sl. No.") or raw_bill.get("meter_sl_no") or ""),
+        "meter_sl_no": str(_pick_bill_val(raw_bill, is_edited, ("meter_sl_no",), ("Meter Sl. No.",)) or ""),
 
-        "meter_rent_count": str(raw_bill.get("Meter Rent Count") or raw_bill.get("meter_rent_count") or ""),
+        "meter_rent_count": str(_pick_bill_val(raw_bill, is_edited, ("meter_rent_count",), ("Meter Rent Count",)) or ""),
 
         "contract_demand": (cd_clean if cd_clean and cd_clean.strip() not in ["—", "None", "nan", "0.00 KW", "0.0 KW", "0 KW", "0.00", "0.0", "0", "0.00 KVA", "0.0 KVA", "0 KVA"] else (f"{load_val:.0f} KVA" if is_ht else f"{load_val:.0f} KW")),
 
-        "security_deposit": _num(raw_bill.get("Security Deposit") or raw_bill.get("security_deposit")),
+        "security_deposit": _num(_pick_bill_val(raw_bill, is_edited, ("security_deposit",), ("Security Deposit",))),
 
-        "md": _num(raw_bill.get("MD") or raw_bill.get("md")),
+        "md": _num(_pick_bill_val(raw_bill, is_edited, ("md",), ("MD",))),
 
-        "cuml_md_kw": _num(raw_bill.get("CUML MD-KW") or raw_bill.get("cuml_md_kw")),
+        "cuml_md_kw": _num(_pick_bill_val(raw_bill, is_edited, ("cuml_md_kw",), ("CUML MD-KW",))),
 
-        "cuml_md_kva": _num(raw_bill.get("CUML MD-KVA") or raw_bill.get("cuml_md_kva")),
+        "cuml_md_kva": _num(_pick_bill_val(raw_bill, is_edited, ("cuml_md_kva",), ("CUML MD-KVA",))),
 
-        "md_kw": _num(raw_bill.get("MD-KW") or raw_bill.get("md_kw")),
+        "md_kw": _num(_pick_bill_val(raw_bill, is_edited, ("md_kw",), ("MD-KW",))),
 
-        "md_kva": _num(raw_bill.get("MD-KVA") or raw_bill.get("md_kva")),
+        "md_kva": _num(_pick_bill_val(raw_bill, is_edited, ("md_kva",), ("MD-KVA",))),
 
-        "slab_normal_kwh": _num(raw_bill.get("Slab Normal - KWH") or raw_bill.get("slab_normal_kwh")),
+        "slab_normal_kwh": _num(_pick_bill_val(raw_bill, is_edited, ("slab_normal_kwh",), ("Slab Normal - KWH",))),
 
-        "slab_peak_kwh": _num(raw_bill.get("Slab Peak - KWH") or raw_bill.get("slab_peak_kwh")),
+        "slab_peak_kwh": _num(_pick_bill_val(raw_bill, is_edited, ("slab_peak_kwh",), ("Slab Peak - KWH",))),
 
-        "slab_solar_kwh": _num(raw_bill.get("Slab Solar - KWH") or raw_bill.get("slab_solar_kwh")),
+        "slab_solar_kwh": _num(_pick_bill_val(raw_bill, is_edited, ("slab_solar_kwh",), ("Slab Solar - KWH",))),
 
-        "energy_charges": _num(raw_bill.get("a. Energy Charges") or raw_bill.get("Energy Charges") or raw_bill.get("energy_charges")),
+        "energy_charges": _num(_pick_bill_val(raw_bill, is_edited, ("energy_charges",), ("a. Energy Charges", "Energy Charges"))),
 
-        "demand_charge": _num(raw_bill.get("Demand Charge / MMFC") or raw_bill.get("demand_charge") or v.get("demand_charge")),
+        "demand_charge": _num(_pick_bill_val(raw_bill, is_edited, ("demand_charge",), ("Demand Charge / MMFC",), v.get("demand_charge"))),
 
-        "tod_incentive": _num(raw_bill.get("tod_incentive") or v.get("tod_incentive")),
+        "tod_incentive": _num(_pick_bill_val(raw_bill, is_edited, ("tod_incentive",), (), v.get("tod_incentive"))),
 
-        "tod_surcharge": _num(raw_bill.get("tod_surcharge") or v.get("tod_surcharge")),
+        "tod_surcharge": _num(_pick_bill_val(raw_bill, is_edited, ("tod_surcharge",), (), v.get("tod_surcharge"))),
 
-        "electricity_charges": _num(raw_bill.get("Electricity Charge (i)") or raw_bill.get("electricity_charges")),
+        "electricity_charges": _num(_pick_bill_val(raw_bill, is_edited, ("electricity_charges",), ("Electricity Charge (i)",))),
 
-        "electricity_duty": _num(raw_bill.get("Electricity Duty (j)") or raw_bill.get("electricity_duty")),
+        "electricity_duty": _num(_pick_bill_val(raw_bill, is_edited, ("electricity_duty",), ("Electricity Duty (j)",))),
 
-        "meter_rent": _num(raw_bill.get("meter_rent") or raw_bill.get("Meter Rent") or raw_bill.get("Meter Rent (k)") or raw_bill.get("meter_rent_rs") or raw_bill.get("Meter Rent (₹)")),
-        "meter_rent_rs": _num(raw_bill.get("meter_rent") or raw_bill.get("Meter Rent") or raw_bill.get("Meter Rent (k)") or raw_bill.get("meter_rent_rs") or raw_bill.get("Meter Rent (₹)")),
+        "meter_rent": _mr_val,
+        "meter_rent_rs": _mr_val,
 
-        "customer_service_charge": _num(raw_bill.get("customer_service_charge") or raw_bill.get("Customer Service Charge") or raw_bill.get("Customer Service") or raw_bill.get("Customer Service Charge (l)") or raw_bill.get("Customer Service (₹)")),
-        "customer_service_charge_rs": _num(raw_bill.get("customer_service_charge") or raw_bill.get("Customer Service Charge") or raw_bill.get("Customer Service") or raw_bill.get("Customer Service Charge (l)") or raw_bill.get("Customer Service (₹)")),
+        "customer_service_charge": _cs_val,
+        "customer_service_charge_rs": _cs_val,
 
-        "dps_rs": _num(raw_bill.get("DPS(Rs.)") or raw_bill.get("dps_rs")),
+        "dps_rs": _num(_pick_bill_val(raw_bill, is_edited, ("dps_rs",), ("DPS(Rs.)",))),
 
-        "current_total": _num(raw_bill.get("Current Total (o)") or raw_bill.get("current_total")),
+        "current_total": _num(_pick_bill_val(raw_bill, is_edited, ("current_total",), ("Current Total (o)",))),
 
-        "prompt_rebate": _num(raw_bill.get("Rebate Allowable") or raw_bill.get("prompt_rebate") or v.get("prompt_rebate")),
+        "prompt_rebate": _num(_pick_bill_val(raw_bill, is_edited, ("prompt_rebate",), ("Rebate Allowable",), v.get("prompt_rebate"))),
 
-        "total_amount_payable": _num(raw_bill.get("Net Payable Amount Before Rbt. Dt.(Rs.)") or raw_bill.get("total_amount_payable") or raw_bill.get("Current Total (o)")),
+        "total_amount_payable": _tot_pay_val,
 
-        "net_after_rebate": _num(raw_bill.get("Net Payable Amount After Rbt. Dt.(Rs.)") or raw_bill.get("net_after_rebate") or v.get("cal_net_after_rebate")),
+        "net_after_rebate": _after_rbt_val,
 
-        "net_payable_amount_before_rbt_dt_rs": _num(raw_bill.get("Net Payable Amount Before Rbt. Dt.(Rs.)") or raw_bill.get("net_payable_amount_before_rbt_dt_rs") or raw_bill.get("total_amount_payable") or raw_bill.get("Current Total (o)")),
+        "net_payable_amount_before_rbt_dt_rs": _before_rbt_val,
 
-        "net_payable_amount_after_rbt_dt_rs": _num(raw_bill.get("Net Payable Amount After Rbt. Dt.(Rs.)") or raw_bill.get("net_payable_amount_after_rbt_dt_rs") or raw_bill.get("net_after_rebate") or v.get("cal_net_after_rebate")),
+        "net_payable_amount_after_rbt_dt_rs": _after_rbt_val,
 
-        "net_before_rebate": _num(raw_bill.get("Net Payable Amount Before Rbt. Dt.(Rs.)") or raw_bill.get("net_payable_amount_before_rbt_dt_rs") or raw_bill.get("total_amount_payable") or raw_bill.get("Current Total (o)")),
+        "net_before_rebate": _before_rbt_val,
 
-        "cal_energy_charges": _num(raw_bill.get("Cal Energy Charges") or v.get("cal_energy_charges")),
+        "cal_energy_charges": _num(_pick_bill_val(raw_bill, is_edited, ("cal_energy_charges",), ("Cal Energy Charges",), v.get("cal_energy_charges"))),
 
-        "diff_energy_charges": _num(raw_bill.get("Diff Energy Charges") or v.get("diff_energy_charges")),
+        "diff_energy_charges": _num(_pick_bill_val(raw_bill, is_edited, ("diff_energy_charges",), ("Diff Energy Charges",), v.get("diff_energy_charges"))),
 
-        "cal_electricity_charges": _num(raw_bill.get("Cal Electricity Charges") or v.get("cal_electricity_charges")),
+        "cal_electricity_charges": _num(_pick_bill_val(raw_bill, is_edited, ("cal_electricity_charges",), ("Cal Electricity Charges",), v.get("cal_electricity_charges"))),
 
-        "diff_electricity_charges": _num(raw_bill.get("Diff Electricity Charges") or v.get("diff_electricity_charges")),
+        "diff_electricity_charges": _num(_pick_bill_val(raw_bill, is_edited, ("diff_electricity_charges",), ("Diff Electricity Charges",), v.get("diff_electricity_charges"))),
 
-        "cal_current_total": _num(raw_bill.get("Cal Current Total") or v.get("cal_current_total")),
+        "cal_current_total": _num(_pick_bill_val(raw_bill, is_edited, ("cal_current_total",), ("Cal Current Total",), v.get("cal_current_total"))),
 
-        "diff_current_total": _num(raw_bill.get("Diff Current Total") or v.get("diff_current_total")),
+        "diff_current_total": _num(_pick_bill_val(raw_bill, is_edited, ("diff_current_total",), ("Diff Current Total",), v.get("diff_current_total"))),
 
         "verification_status": clean_status,
 
-        "is_edited": bool(raw_bill.get("is_edited", False)),
+        "is_edited": is_edited,
 
         "edited_by": raw_bill.get("edited_by"),
 
@@ -6788,11 +6843,329 @@ def get_bill_review_queue() -> pd.DataFrame:
 
 
 
+_BILL_REVIEW_QUEUE_COLUMNS = {
+    "candidate_id", "bill_number", "consumer_account_no", "toll_plaza_id",
+    "bill_type", "consumer_scope", "bill_month", "bill_basis", "amount", "units",
+    "exception_reason", "hold_reason_code", "status", "raw_payload", "source_filename",
+    "sanctioned_load_kw", "contract_demand", "security_deposit", "md", "cuml_md_kva",
+    "cuml_md_kw", "dps_rs", "rebate_date", "meter_sl_no", "section", "sub_division",
+    "tariff_category", "net_payable_amount_before_rbt_dt_rs", "net_payable_amount_after_rbt_dt_rs",
+}
+
+_CORRECTION_TO_RAW_ALIASES: dict[str, tuple[str, ...]] = {
+    "bill_number": ("Bill Number",),
+    "consumer_account_no": ("Consumer A/c No.",),
+    "bill_month": ("Bill Month",),
+    "bill_period": ("Bill Period",),
+    "bill_days": ("Bill Days/Months",),
+    "bill_basis": ("Bill Basis",),
+    "bill_issue_date": ("Bill Issue Date",),
+    "due_date": ("Due Date",),
+    "rebate_date": ("Rebate Date",),
+    "tariff_category": ("Tariff Category",),
+    "tariff_type": ("Tariff Type",),
+    "division": ("Division",),
+    "sub_division": ("Sub-Division",),
+    "section": ("Section",),
+    "meter_sl_no": ("Meter Sl. No.",),
+    "contract_demand": ("Contract Demand",),
+    "sanctioned_load_kw": ("Sanctioned Load (KW)",),
+    "security_deposit": ("Security Deposit",),
+    "md": ("MD",),
+    "md_kw": ("MD-KW",),
+    "md_kva": ("MD-KVA",),
+    "cuml_md_kw": ("CUML MD-KW",),
+    "cuml_md_kva": ("CUML MD-KVA",),
+    "slab_normal_kwh": ("Slab Normal - KWH", "Slab 1 - KWH"),
+    "slab_peak_kwh": ("Slab Peak - KWH",),
+    "slab_solar_kwh": ("Slab Solar - KWH",),
+    "total_billed_kwh": ("Total Billed Units", "units"),
+    "units": ("Total Billed Units", "total_billed_kwh"),
+    "energy_charges": ("a. Energy Charges", "Energy Charges"),
+    "demand_charge": ("Demand Charge / MMFC",),
+    "electricity_charges": ("Electricity Charge (i)",),
+    "electricity_duty": ("Electricity Duty (j)",),
+    "meter_rent": ("Meter Rent (k)", "Meter Rent", "meter_rent_rs", "Meter Rent (₹)"),
+    "customer_service_charge": (
+        "Customer Service Charge (l)",
+        "Customer Service Charge",
+        "Customer Service",
+        "customer_service_charge_rs",
+        "Customer Service (₹)",
+    ),
+    "ebill_rebate": ("EBill Rebate",),
+    "dps_rs": ("DPS(Rs.)",),
+    "current_total": ("Current Total (o)",),
+    "prompt_rebate": ("Rebate Allowable",),
+    "net_payable_amount_before_rbt_dt_rs": ("Net Payable Amount Before Rbt. Dt.(Rs.)", "total_amount_payable", "amount"),
+    "total_amount_payable": ("Net Payable Amount Before Rbt. Dt.(Rs.)", "net_payable_amount_before_rbt_dt_rs", "amount"),
+    "amount": ("Net Payable Amount Before Rbt. Dt.(Rs.)", "net_payable_amount_before_rbt_dt_rs", "total_amount_payable"),
+    "net_payable_amount_after_rbt_dt_rs": ("Net Payable Amount After Rbt. Dt.(Rs.)", "net_after_rebate"),
+    "net_after_rebate": ("Net Payable Amount After Rbt. Dt.(Rs.)", "net_payable_amount_after_rbt_dt_rs"),
+    "toll_plaza_id": ("Toll Plaza ID",),
+    "bill_type": ("Bill Type",),
+    "consumer_scope": ("Consumer Scope",),
+    "source_filename": ("Source PDF",),
+    "verification_status": ("Audit Verdict",),
+}
+
+
+def _safe_uuid(candidate_id: Any | None = None) -> str:
+    """Validate UUID string or generate a fresh UUIDv4."""
+    if candidate_id:
+        try:
+            return str(uuid.UUID(str(candidate_id).strip()))
+        except Exception:
+            pass
+    return str(uuid.uuid4())
+
+
+def _json_safe_value(val: Any) -> Any:
+    """Recursively convert pandas/numpy/NaN values into strict JSON-serializable Python types."""
+    if val is None or isinstance(val, (bytes, bytearray)):
+        return None
+    if isinstance(val, dict):
+        return {str(k): _json_safe_value(v) for k, v in val.items() if k != "raw_bytes" and k != "content" and k != "raw_content"}
+    if isinstance(val, (list, tuple)):
+        return [_json_safe_value(v) for v in val]
+    if isinstance(val, float):
+        return 0.0 if (math.isnan(val) or math.isinf(val)) else val
+    if hasattr(val, "item"):
+        try:
+            return _json_safe_value(val.item())
+        except Exception:
+            return str(val)
+    if hasattr(val, "isoformat"):
+        return val.isoformat()
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
+    return val
+
+
+def _safe_norm_month(raw_month: Any) -> str:
+    s = str(raw_month or "").strip()
+    if not s or s in ("—", "-", "?", "None", "nan"):
+        return s
+    try:
+        from bill_extractor.extractor_receipt_full import normalize_bill_month
+        norm = normalize_bill_month(s)
+        return norm or s
+    except Exception:
+        return s
+
+
+def _sync_review_queue_db_row(cand: dict[str, Any]) -> dict[str, Any]:
+    """Build a Postgres `bill_review_queue`-safe dictionary from merged candidate fields."""
+    safe_raw = _json_safe_value(cand.get("raw_payload") if isinstance(cand.get("raw_payload"), dict) else cand) or {}
+    row: dict[str, Any] = {}
+    for k in _BILL_REVIEW_QUEUE_COLUMNS:
+        if k == "raw_payload":
+            row[k] = safe_raw
+            continue
+        val = cand.get(k)
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            for alias in _CORRECTION_TO_RAW_ALIASES.get(k, ()):
+                if alias in safe_raw and safe_raw[alias] is not None:
+                    val = safe_raw[alias]
+                    break
+        if val is not None:
+            row[k] = _json_safe_value(val)
+    if "bill_month" in row and row["bill_month"]:
+        row["bill_month"] = _safe_norm_month(row["bill_month"])
+    return row
+
+
+def _merge_review_candidate_with_corrections(
+    cand_row: dict[str, Any],
+    corrections: dict[str, Any] | None = None,
+    recalculate: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Unpack `raw_payload`, apply operator edits across both snake_case and Title-Case aliases,
+    resolve consumer metadata, and re-run arithmetic verification on edited fields.
+    """
+    raw_p = cand_row.get("raw_payload")
+    if isinstance(raw_p, str):
+        try:
+            raw_p = json.loads(raw_p)
+        except Exception:
+            raw_p = {}
+    base_bill: dict[str, Any] = dict(raw_p) if isinstance(raw_p, dict) else {}
+
+    # Overlay non-blank / non-null top-level review queue columns without clobbering richer raw_payload fields
+    merged = dict(base_bill)
+    for k, v in cand_row.items():
+        if k == "raw_payload":
+            continue
+        if v is None or (isinstance(v, float) and math.isnan(v)):
+            continue
+        if isinstance(v, str) and v.strip() == "" and merged.get(k) not in (None, ""):
+            continue
+        merged[k] = v
+
+    corr = {k: v for k, v in (corrections or {}).items() if v is not None}
+
+    # Resolve consumer dimensions if consumer A/C changed or metadata is blank
+    ac_no = str(corr.get("consumer_account_no") or merged.get("consumer_account_no") or merged.get("Consumer A/c No.") or "").strip()
+    prev_ac = str(merged.get("consumer_account_no") or merged.get("Consumer A/c No.") or "").strip()
+    if ac_no and (ac_no != prev_ac or not merged.get("toll_plaza_id")):
+        try:
+            c_map = get_consumer_mapping_dict()
+            c_meta = c_map.get(ac_no, {})
+            if c_meta:
+                corr.setdefault("toll_plaza_id", c_meta.get("toll_plaza_id"))
+                corr.setdefault("bill_type", c_meta.get("bill_type"))
+                corr.setdefault("consumer_scope", c_meta.get("consumer_scope"))
+        except Exception:
+            pass
+
+    if corr:
+        # Handle slab vs total units consistency cleanly
+        slabs_edited = any(k in corr for k in ("slab_normal_kwh", "slab_peak_kwh", "slab_solar_kwh"))
+        tot_edited = any(k in corr for k in ("total_billed_kwh", "units"))
+        if slabs_edited and not tot_edited:
+            s_n = _num(_pick_defined({**merged, **corr}, "slab_normal_kwh", "Slab Normal - KWH"))
+            s_p = _num(_pick_defined({**merged, **corr}, "slab_peak_kwh", "Slab Peak - KWH"))
+            s_s = _num(_pick_defined({**merged, **corr}, "slab_solar_kwh", "Slab Solar - KWH"))
+            tot_u = round(s_n + s_p + s_s, 2)
+            corr["total_billed_kwh"] = tot_u
+            corr["units"] = tot_u
+        elif tot_edited and not slabs_edited:
+            tot_u = _num(_pick_defined(corr, "total_billed_kwh", "units"))
+            corr["total_billed_kwh"] = tot_u
+            corr["units"] = tot_u
+            cur_p = _num(_pick_defined(merged, "slab_peak_kwh", "Slab Peak - KWH"))
+            cur_s = _num(_pick_defined(merged, "slab_solar_kwh", "Slab Solar - KWH"))
+            if cur_p == 0.0 and cur_s == 0.0:
+                corr["slab_normal_kwh"] = tot_u
+
+        # Keep payable aliases aligned when operator edits primary payable/amount field
+        pay_val = _pick_defined(corr, "total_amount_payable", "net_payable_amount_before_rbt_dt_rs", "amount")
+        if pay_val is not None:
+            p_num = _num(pay_val)
+            corr.setdefault("total_amount_payable", p_num)
+            corr.setdefault("net_payable_amount_before_rbt_dt_rs", p_num)
+            corr.setdefault("amount", p_num)
+
+        # Propagate edits into merged candidate and all aliases inside raw_payload
+        raw_updated = dict(base_bill)
+        for k, v in corr.items():
+            if k == "bill_month" and v:
+                v = _safe_norm_month(v)
+            elif k == "bill_basis" and v:
+                v = str(v).strip().upper()
+            merged[k] = v
+            raw_updated[k] = v
+            for alias in _CORRECTION_TO_RAW_ALIASES.get(k, ()):
+                merged[alias] = v
+                raw_updated[alias] = v
+
+        # Reverse sync: if Title-Case key edited directly, reflect back to snake_case key
+        for snake_k, aliases in _CORRECTION_TO_RAW_ALIASES.items():
+            for alias in aliases:
+                if alias in corr and snake_k not in corr:
+                    val = _safe_norm_month(corr[alias]) if snake_k == "bill_month" else corr[alias]
+                    merged[snake_k] = val
+                    raw_updated[snake_k] = val
+                    break
+
+        merged["is_edited"] = True
+        merged["edited_by"] = str(corr.get("edited_by") or merged.get("edited_by") or "Admin")
+        merged["edited_at"] = datetime.now(timezone.utc).isoformat()
+        if "edit_notes" in corr and corr["edit_notes"] is not None:
+            merged["edit_notes"] = str(corr["edit_notes"])
+        raw_updated["is_edited"] = True
+        raw_updated["edited_by"] = merged["edited_by"]
+        raw_updated["edited_at"] = merged["edited_at"]
+        if merged.get("edit_notes"):
+            raw_updated["edit_notes"] = merged["edit_notes"]
+        merged["raw_payload"] = raw_updated
+
+    if merged.get("bill_month"):
+        norm_m = _safe_norm_month(merged["bill_month"])
+        merged["bill_month"] = norm_m
+        merged["Bill Month"] = norm_m
+        if isinstance(merged.get("raw_payload"), dict):
+            merged["raw_payload"]["Bill Month"] = norm_m
+            merged["raw_payload"]["bill_month"] = norm_m
+
+    # Ensure units/amount synced cleanly
+    s_norm = _num(_pick_defined(merged, "slab_normal_kwh", "Slab Normal - KWH"))
+    s_peak = _num(_pick_defined(merged, "slab_peak_kwh", "Slab Peak - KWH"))
+    s_sol = _num(_pick_defined(merged, "slab_solar_kwh", "Slab Solar - KWH"))
+    tot_units = _num(_pick_defined(merged, "total_billed_kwh", "units", "Total Billed Units"))
+    if tot_units == 0.0 and (s_norm or s_peak or s_sol):
+        tot_units = round(s_norm + s_peak + s_sol, 2)
+    merged["units"] = tot_units
+    merged["total_billed_kwh"] = tot_units
+
+    amt_val = _num(_pick_defined(
+        merged,
+        "total_amount_payable",
+        "net_payable_amount_before_rbt_dt_rs",
+        "amount",
+        "Net Payable Amount Before Rbt. Dt.(Rs.)",
+        "Current Total (o)",
+        "current_total",
+    ))
+    merged["amount"] = round(amt_val, 2)
+    merged["total_amount_payable"] = round(amt_val, 2)
+
+    v_new: dict[str, Any] = {}
+    if recalculate:
+        try:
+            from bill_extractor.verifier import verify_bill_calculations
+            audit_input = dict(merged)
+            audit_input["is_edited"] = True
+            v_new = verify_bill_calculations(audit_input, raw_text="")
+            for src_k, dest_title in (
+                ("cal_energy_charges", "Cal Energy Charges"),
+                ("diff_energy_charges", "Diff Energy Charges"),
+                ("cal_electricity_charges", "Cal Electricity Charges"),
+                ("diff_electricity_charges", "Diff Electricity Charges"),
+                ("cal_current_total", "Cal Current Total"),
+                ("diff_current_total", "Diff Current Total"),
+            ):
+                if src_k in v_new:
+                    merged[src_k] = v_new[src_k]
+                    merged[dest_title] = v_new[src_k]
+                    if isinstance(merged.get("raw_payload"), dict):
+                        merged["raw_payload"][src_k] = v_new[src_k]
+                        merged["raw_payload"][dest_title] = v_new[src_k]
+        except Exception:
+            v_new = {}
+
+    return merged, v_new
+
+
+def _persist_review_queue_row(client: Any, db_row: dict[str, Any], is_update: bool = False) -> None:
+    """Persist review candidate to Supabase `bill_review_queue`, pruning unavailable columns if needed."""
+    if not client:
+        return
+    cleaned = dict(db_row)
+    for _ in range(15):
+        try:
+            if is_update and cleaned.get("candidate_id"):
+                upd_payload = {k: v for k, v in cleaned.items() if k != "candidate_id"}
+                client.table("bill_review_queue").update(upd_payload).eq("candidate_id", cleaned["candidate_id"]).execute()
+            else:
+                client.table("bill_review_queue").upsert(cleaned).execute()
+            return
+        except Exception as exc:
+            missing_col = _extract_missing_column(str(exc))
+            if missing_col and missing_col in cleaned:
+                cleaned.pop(missing_col, None)
+                continue
+            return
+
+
 def save_to_review_queue(candidate: dict[str, Any], prevent_duplicates: bool = True) -> dict[str, Any]:
 
     """Adds an uncertain, mismatched or provisional bill to review queue with duplicate rejection."""
 
-    b_no = str(candidate.get("bill_number") or "").strip()
+    b_no = str(candidate.get("bill_number") or candidate.get("Bill Number") or "").strip()
 
     if prevent_duplicates and b_no:
 
@@ -6808,54 +7181,106 @@ def save_to_review_queue(candidate: dict[str, Any], prevent_duplicates: bool = T
 
             }
 
-
+    q = st.session_state.setdefault("bill_review_queue", [])
+    if prevent_duplicates and b_no and any(str(c.get("bill_number") or "").strip() == b_no for c in q):
+        return {
+            "status": "DUPLICATE_REJECTED",
+            "error": f"Duplicate rejected: Bill {b_no} already exists in review queue."
+        }
 
     client = get_supabase_client()
 
-    cid = candidate.get("candidate_id") or f"REV-{int(time.time()*1000)}"
+    raw_cid = candidate.get("candidate_id")
+    cid = _safe_uuid(raw_cid) if (client and _is_cacheable_client(client)) or not raw_cid else str(raw_cid)
 
+    candidate = dict(candidate)
     candidate["candidate_id"] = cid
-
     candidate["status"] = "REVIEW"
+    if candidate.get("bill_month"):
+        candidate["bill_month"] = _safe_norm_month(candidate["bill_month"])
 
+    merged, _ = _merge_review_candidate_with_corrections(candidate, corrections=None, recalculate=False)
+    merged["candidate_id"] = cid
+    merged["status"] = "REVIEW"
+    db_row = _sync_review_queue_db_row(merged)
 
+    _persist_review_queue_row(client, db_row, is_update=False)
 
-    if client:
+    _IN_MEMORY_REVIEW_QUEUE[cid] = db_row
 
-        try:
-
-            client.table("bill_review_queue").upsert(candidate).execute()
-
-        except Exception:
-
-            pass
-
-
-
-    _IN_MEMORY_REVIEW_QUEUE[cid] = candidate
-
-    q = st.session_state.setdefault("bill_review_queue", [])
-
-    if any(str(c.get("bill_number") or "").strip() == b_no for c in q if b_no):
-
-        return {
-
-            "status": "DUPLICATE_REJECTED",
-
-            "error": f"Duplicate rejected: Bill {b_no} already exists in review queue."
-
-        }
-
-    q.append(candidate)
+    existing_idx = next((idx for idx, c in enumerate(q) if c.get("candidate_id") == cid), None)
+    if existing_idx is not None:
+        q[existing_idx] = db_row
+    else:
+        q.append(db_row)
 
     invalidate_db_caches("review_queue")
 
-    log_audit_event("HELD_IN_REVIEW", f"Bill {candidate.get('bill_number')} held: {candidate.get('exception_reason')}", "CANDIDATE", cid, "HELD")
+    log_audit_event("HELD_IN_REVIEW", f"Bill {db_row.get('bill_number')} held: {db_row.get('exception_reason')}", "CANDIDATE", cid, "HELD")
 
     return {"status": "SUCCESS", "candidate_id": cid}
 
 
+def update_review_candidate(candidate_id: str, corrections: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Update any fields of a held bill in the Review Queue, recalculate formulas, and persist without posting yet."""
+    queue_df = get_bill_review_queue()
+    cand_row: dict[str, Any] = {}
+    if not queue_df.empty and "candidate_id" in queue_df.columns:
+        matches = queue_df[queue_df["candidate_id"].astype(str) == str(candidate_id)]
+        if not matches.empty:
+            cand_row = matches.iloc[0].to_dict()
+    if not cand_row and candidate_id in _IN_MEMORY_REVIEW_QUEUE:
+        cand_row = dict(_IN_MEMORY_REVIEW_QUEUE[candidate_id])
+    if not cand_row and "bill_review_queue" in st.session_state:
+        for c in st.session_state["bill_review_queue"]:
+            if str(c.get("candidate_id")) == str(candidate_id):
+                cand_row = dict(c)
+                break
 
+    if not cand_row:
+        return {"status": "ERROR", "message": f"Candidate {candidate_id} not found in review queue"}
+
+    merged, v_new = _merge_review_candidate_with_corrections(cand_row, corrections=corrections or {}, recalculate=True)
+    merged["candidate_id"] = cand_row.get("candidate_id") or candidate_id
+    merged["status"] = "REVIEW"
+
+    notes = str(merged.get("edit_notes") or "").strip()
+    if v_new.get("is_valid"):
+        reason_msg = "Admin edited · All calculations balanced ✓ (Ready to Post)"
+    elif v_new.get("mismatch_reason"):
+        reason_msg = f"Admin edited · {v_new['mismatch_reason']}"
+    else:
+        reason_msg = str(merged.get("exception_reason") or "Admin edited in Review Queue")
+    if notes:
+        reason_msg = f"{reason_msg} [{notes}]"
+    merged["exception_reason"] = reason_msg
+
+    db_row = _sync_review_queue_db_row(merged)
+    db_row["candidate_id"] = str(cand_row.get("candidate_id") or candidate_id)
+
+    client = get_supabase_client()
+    _persist_review_queue_row(client, db_row, is_update=True)
+
+    _IN_MEMORY_REVIEW_QUEUE[db_row["candidate_id"]] = db_row
+    q = st.session_state.setdefault("bill_review_queue", [])
+    replaced = False
+    for idx, item in enumerate(q):
+        if str(item.get("candidate_id")) == db_row["candidate_id"]:
+            q[idx] = db_row
+            replaced = True
+            break
+    if not replaced:
+        q.append(db_row)
+
+    invalidate_db_caches("review_queue")
+    log_audit_event(
+        "HELD_DRAFT_EDITED",
+        f"Held Bill {db_row.get('bill_number')} modified in review queue ({notes or 'calculation fix'})",
+        "CANDIDATE",
+        db_row["candidate_id"],
+        "EDITED",
+    )
+    return {"status": "SUCCESS", "candidate": db_row, "verification": v_new, "message": f"Draft for Bill {db_row.get('bill_number')} updated and recalculated"}
 
 
 def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -6870,91 +7295,88 @@ def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None =
 
     queue_df = get_bill_review_queue()
 
-    if queue_df.empty:
+    cand: dict[str, Any] = {}
+    if not queue_df.empty and "candidate_id" in queue_df.columns:
+        matches = queue_df[queue_df["candidate_id"].astype(str) == str(candidate_id)]
+        if not matches.empty:
+            cand = matches.iloc[0].to_dict()
 
-        return {"status": "ERROR", "message": "Review queue is empty"}
+    if not cand and candidate_id in _IN_MEMORY_REVIEW_QUEUE:
+        cand = dict(_IN_MEMORY_REVIEW_QUEUE[candidate_id])
 
+    if not cand and "bill_review_queue" in st.session_state:
+        for c in st.session_state["bill_review_queue"]:
+            if str(c.get("candidate_id")) == str(candidate_id):
+                cand = dict(c)
+                break
 
-
-    matches = queue_df[queue_df["candidate_id"] == candidate_id]
-
-    if matches.empty:
-
+    if not cand:
         return {"status": "ERROR", "message": f"Candidate {candidate_id} not found in review queue"}
 
+    had_edits = bool(corrections) or bool(cand.get("is_edited"))
+    cand, v_new = _merge_review_candidate_with_corrections(cand, corrections=corrections, recalculate=True)
 
-
-    cand = matches.iloc[0].to_dict()
-
-
-
-    # Unpack raw_payload if present so that all 13 fields and slab details are present
-
-    raw_p = cand.get("raw_payload")
-
-    if isinstance(raw_p, dict):
-
-        base_bill = dict(raw_p)
-
-        base_bill.update(cand)
-
-        cand = base_bill
-
-
-
-    if corrections:
-
-        cand.update(corrections)
-
+    if had_edits:
+        explicit_status = (corrections or {}).get("verification_status")
+        if explicit_status and str(explicit_status).strip().upper() in ("CORRECTED", "MANUALLY_VERIFIED", "VERIFIED_MATCH"):
+            final_verdict = str(explicit_status).strip().upper()
+        else:
+            final_verdict = "CORRECTED" if v_new.get("is_valid") else "MANUALLY_VERIFIED"
         cand["is_edited"] = True
-
-        cand["edited_by"] = corrections.get("edited_by", "Operator")
-
+        cand["edited_by"] = (corrections or {}).get("edited_by") or cand.get("edited_by") or "Admin"
         cand["edited_at"] = datetime.now(timezone.utc).isoformat()
-
-        cand["edit_notes"] = corrections.get("edit_notes", "Verified and posted via Review Queue")
-
+        cand["edit_notes"] = (corrections or {}).get("edit_notes") or cand.get("edit_notes") or "Edited and posted via Review Queue"
+        cand["verification_status"] = final_verdict
+        cand["audit_verdict"] = f"{final_verdict} ✓"
+        cand["Audit Verdict"] = final_verdict
+    else:
         cand["verification_status"] = "MANUALLY_VERIFIED"
-
         cand["audit_verdict"] = "MANUALLY_VERIFIED ✓"
-
-
+        cand["Audit Verdict"] = "MANUALLY_VERIFIED"
 
     b_no = str(cand.get("bill_number") or "").strip()
 
     ac_no = str(cand.get("consumer_account_no") or "").strip()
 
-    b_mo = str(cand.get("bill_month") or "").strip()
+    b_mo = _safe_norm_month(cand.get("bill_month") or "")
+    cand["bill_month"] = b_mo
+    cand["Bill Month"] = b_mo
 
     b_basis = str(cand.get("bill_basis", "ACTUAL")).strip().upper()
 
+    if not b_no:
+        return {"status": "ERROR", "message": "Bill Number cannot be blank when posting to official register."}
 
-
-    # Duplicate check: normalized consumer + month + basis
-
+    # Duplicate check: active (non-voided) exact bill number or normalized consumer + month + ACTUAL
     existing_bills = get_all_energy_bills()
 
     if not existing_bills.empty:
+        active_existing = (
+            existing_bills[~existing_bills["is_voided"].fillna(False).astype(bool)]
+            if "is_voided" in existing_bills.columns
+            else existing_bills
+        )
 
-        dups = existing_bills[
+        if not active_existing.empty and "bill_number" in active_existing.columns:
+            exact_dups = active_existing[active_existing["bill_number"].astype(str).str.strip() == b_no]
+            if not exact_dups.empty:
+                log_audit_event("DUPLICATE_REJECTED", f"Attempted duplicate bill #{b_no} for {ac_no} {b_mo}", "BILL", b_no, "DUPLICATE_REJECTED")
+                return {"status": "ERROR", "message": f"Duplicate bill rejected: Bill #{b_no} is already registered in official register"}
 
-            (existing_bills["consumer_account_no"].astype(str).str.strip() == str(ac_no).strip()) &
-
-            (existing_bills["bill_month"].astype(str).str.strip() == str(b_mo).strip())
-
+        dups = active_existing[
+            (active_existing["consumer_account_no"].astype(str).str.strip() == ac_no) &
+            (active_existing["bill_month"].apply(_safe_norm_month) == b_mo)
         ]
 
         if not dups.empty and b_basis == "ACTUAL":
 
-            act_dups = dups[dups.get("bill_basis", "ACTUAL") == "ACTUAL"] if "bill_basis" in dups.columns else dups
+            act_dups = dups[dups["bill_basis"].astype(str).str.upper() == "ACTUAL"] if "bill_basis" in dups.columns else dups
 
             if not act_dups.empty and any(str(bn).strip() != b_no for bn in act_dups["bill_number"]):
 
                 log_audit_event("DUPLICATE_REJECTED", f"Attempted duplicate bill for {ac_no} {b_mo} ({b_no})", "BILL", b_no, "DUPLICATE_REJECTED")
 
                 return {"status": "ERROR", "message": f"Duplicate bill rejected: {ac_no} for {b_mo} already has official bill {act_dups.iloc[0]['bill_number']}"}
-
-
 
     # Average-to-Actual replacement workflow
 
@@ -6966,9 +7388,9 @@ def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None =
 
             avg_match = prov_bills[
 
-                (prov_bills["consumer_account_no"].astype(str).str.strip() == str(ac_no).strip()) &
+                (prov_bills["consumer_account_no"].astype(str).str.strip() == ac_no) &
 
-                (prov_bills["bill_month"].astype(str).str.strip() == str(b_mo).strip())
+                (prov_bills["bill_month"].apply(_safe_norm_month) == b_mo)
 
             ]
 
@@ -6978,25 +7400,20 @@ def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None =
 
                 replace_average_with_actual(avg_b_no, cand)
 
-
-
-    # Post to energy_bills with verification status
-
-    save_res = save_energy_bill(cand, prevent_duplicates=False)
-
-
+    # Post to energy_bills with verification status; only remove from review queue if Supabase save succeeded
+    save_res = save_energy_bill(cand, verifier_result=v_new, prevent_duplicates=False)
+    if save_res.get("status") != "SUCCESS":
+        err_msg = save_res.get("cloud_error") or save_res.get("error") or "Failed to post bill to Supabase energy_bills"
+        return {"status": "ERROR", "message": str(err_msg)}
 
     # Remove from review queue
-
     delete_held_draft(candidate_id)
-
-
 
     invalidate_db_caches("review_queue", "bills")
 
     log_audit_event("BILL_VERIFIED_AND_POSTED", f"Bill {b_no} ({ac_no} {b_mo}) verified and posted to official register", "BILL", b_no, "POSTED")
 
-    return {"status": "SUCCESS", "bill_number": b_no, "is_edited": bool(cand.get("is_edited", False)), "payload": save_res.get("payload", cand), "message": f"Bill {b_no} officially verified and posted to register"}
+    return {"status": "SUCCESS", "bill_number": b_no, "is_edited": bool(cand.get("is_edited", False)), "payload": save_res.get("payload", cand), "verification": v_new, "message": f"Bill {b_no} officially verified and posted to register"}
 
 
 
@@ -7060,9 +7477,9 @@ def get_rejected_bills_bucket() -> pd.DataFrame:
         if client and not _is_relation_missing("bill_rejected_bucket", client):
             try:
                 rows = _fetch_all_rows(
-                    lambda: client.table("bill_rejected_bucket").select("*").order("created_at", desc=True).order("rejection_id")
+                    lambda: client.table("bill_rejected_bucket").select("*").order("rejected_at", desc=True).order("rejection_id")
                     if _is_cacheable_client(client)
-                    else client.table("bill_rejected_bucket").select("*").order("created_at", desc=True),
+                    else client.table("bill_rejected_bucket").select("*").order("rejected_at", desc=True),
                     client,
                 )
                 if rows:
@@ -7115,9 +7532,9 @@ def move_to_rejected_bucket(
 
     target_dict = {}
 
-    if not queue_df.empty:
+    if not queue_df.empty and "candidate_id" in queue_df.columns:
 
-        matches = queue_df[queue_df["candidate_id"] == candidate_id]
+        matches = queue_df[queue_df["candidate_id"].astype(str) == str(candidate_id)]
 
         if not matches.empty:
 
@@ -7149,7 +7566,7 @@ def move_to_rejected_bucket(
 
 
 
-    rejection_id = f"REJ-{int(time.time()*1000)}"
+    rejection_id = _safe_uuid()
 
     b_no = str(target_dict.get("bill_number") or target_dict.get("identifier") or "UNKNOWN").strip()
 
@@ -7167,45 +7584,53 @@ def move_to_rejected_bucket(
 
         "rejection_id": rejection_id,
 
-        "candidate_id": candidate_id,
+        "candidate_id": str(candidate_id),
 
         "bill_number": b_no,
 
         "consumer_account_no": ac_no,
 
-        "bill_month": b_mo,
+        "toll_plaza_id": str(target_dict.get("toll_plaza_id") or "") or None,
+
+        "bill_type": str(target_dict.get("bill_type") or "LT"),
+
+        "bill_month": _safe_norm_month(b_mo),
 
         "amount": amt,
+
+        "units": _clean_kpi_num(target_dict.get("units") or target_dict.get("total_billed_kwh")),
 
         "source_filename": fname,
 
         "rejection_reason": reason,
 
-        "rejection_notes": notes,
+        "audit_notes": notes,
 
         "rejected_by": rejected_by,
 
-        "rejected_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "rejected_at": datetime.now(timezone.utc).isoformat(),
 
-        "raw_payload": target_dict.get("raw_payload") or target_dict,
-
-        "status": "REJECTED",
+        "raw_payload": _json_safe_value(target_dict.get("raw_payload") or target_dict),
 
     }
 
-
+    rej_record = {k: v for k, v in rej_record.items() if v is not None}
 
     client = get_supabase_client()
 
     if client:
 
-        try:
-
-            client.table("bill_rejected_bucket").upsert(rej_record).execute()
-
-        except Exception:
-
-            pass
+        cleaned_rej = dict(rej_record)
+        for _ in range(10):
+            try:
+                client.table("bill_rejected_bucket").upsert(cleaned_rej).execute()
+                break
+            except Exception as exc:
+                missing_col = _extract_missing_column(str(exc))
+                if missing_col and missing_col in cleaned_rej:
+                    cleaned_rej.pop(missing_col, None)
+                    continue
+                break
 
 
 
@@ -7239,7 +7664,7 @@ def save_rejected_bill(record: dict[str, Any]) -> dict[str, Any]:
 
     """Records any rejected bill or duplicate file directly to rejected bucket."""
 
-    rejection_id = record.get("rejection_id") or f"REJ-{int(time.time()*1000)}"
+    rejection_id = _safe_uuid(record.get("rejection_id")) if record.get("rejection_id") else _safe_uuid()
 
     record["rejection_id"] = rejection_id
 
@@ -7305,11 +7730,14 @@ def restore_rejected_bill(rejection_id: str) -> dict[str, Any]:
 
     raw_p = rej_item.get("raw_payload") or {}
 
+    if isinstance(raw_p, str):
+        try:
+            raw_p = json.loads(raw_p)
+        except Exception:
+            raw_p = {}
     cand_data = dict(raw_p) if isinstance(raw_p, dict) else {}
 
-
-
-    cand_data["candidate_id"] = rej_item.get("candidate_id") or f"REV-{int(time.time()*1000)}"
+    cand_data["candidate_id"] = _safe_uuid(rej_item.get("candidate_id"))
 
     cand_data["bill_number"] = rej_item.get("bill_number") or cand_data.get("bill_number")
 

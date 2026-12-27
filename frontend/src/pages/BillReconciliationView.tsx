@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 
 import { api } from '../api';
 
+import { ReviewEditPostModal } from '../components/ReviewEditPostModal';
+
 import { CandidateResult, OfficialBill, ReviewQueueItem, ReceiptItem, MergedReconciliationItem, MonthWiseClearanceSummary, UnbilledConsumerAccount } from '../types';
 
 import {
@@ -37,6 +39,8 @@ import {
   Calculator,
 
   Sparkles,
+
+  Edit3,
 
 } from 'lucide-react';
 
@@ -116,6 +120,8 @@ export const BillReconciliationView: React.FC = () => {
   // Review Queue State
 
   const [reviewQueue, setReviewQueue] = useState<ReviewQueueItem[]>([]);
+
+  const [editingReviewItem, setEditingReviewItem] = useState<ReviewQueueItem | null>(null);
 
   // Official Register State
 
@@ -509,6 +515,32 @@ export const BillReconciliationView: React.FC = () => {
   };
 
 
+
+  const openReviewEditor = (item: ReviewQueueItem) => {
+
+    if (consumers.length === 0) void fetchResource('consumers');
+
+    setEditingReviewItem(item);
+
+  };
+
+  const handleRejectCandidate = async (cid: string, reason = 'Operator rejected') => {
+
+    if (!confirm(`Move candidate ${cid} to Rejected Bucket?`)) return;
+
+    try {
+
+      await api.rejectReviewCandidate(cid, reason);
+
+      loadTabData(true);
+
+    } catch (e: any) {
+
+      alert('Error rejecting candidate: ' + e.message);
+
+    }
+
+  };
 
   const handlePostCandidate = async (cid: string) => {
 
@@ -1344,6 +1376,60 @@ export const BillReconciliationView: React.FC = () => {
 
                                   </span>
 
+                                  {cand.result === 'REVIEW' && cand.candidate_id && (
+
+                                    <button
+
+                                      type="button"
+
+                                      onClick={(e) => {
+
+                                        e.stopPropagation();
+
+                                        const matched = reviewQueue.find((r) => String(r.candidate_id) === String(cand.candidate_id));
+
+                                        openReviewEditor(
+
+                                          matched || {
+
+                                            candidate_id: cand.candidate_id!,
+
+                                            bill_number: cand.identifier || cand.payload?.['Bill Number'] || '',
+
+                                            consumer_account_no: cand.consumer || '',
+
+                                            bill_month: cand.month || '',
+
+                                            bill_basis: cand.payload?.['Bill Basis'] || 'ACTUAL',
+
+                                            amount: cand.amount || 0,
+
+                                            exception_reason: cand.detail || 'Held for review',
+
+                                            hold_reason_code: 'ARITHMETIC_MISMATCH',
+
+                                            status: 'REVIEW',
+
+                                            source_filename: cand.file,
+
+                                            raw_payload: cand.payload || {},
+
+                                          }
+
+                                        );
+
+                                      }}
+
+                                      className="mt-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 text-amber-300 text-[10px] font-sans font-semibold inline-flex items-center gap-1 cursor-pointer"
+
+                                    >
+
+                                      <Edit3 className="w-3 h-3" /> Edit &amp; Post
+
+                                    </button>
+
+                                  )}
+
                                 </td>
 
                               </tr>
@@ -1760,13 +1846,25 @@ export const BillReconciliationView: React.FC = () => {
 
                     <td className="px-6 py-3 text-slate-300 font-sans max-w-xs">{item.exception_reason}</td>
 
-                    <td className="px-6 py-3 text-right space-x-2 font-sans">
+                    <td className="px-6 py-3 text-right space-x-2 font-sans whitespace-nowrap">
+
+                      <button
+
+                        onClick={() => openReviewEditor(item)}
+
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer"
+
+                      >
+
+                        <Edit3 className="w-3 h-3" /> Edit &amp; Post
+
+                      </button>
 
                       <button
 
                         onClick={() => handlePostCandidate(item.candidate_id)}
 
-                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold transition"
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold transition cursor-pointer"
 
                       >
 
@@ -1776,9 +1874,21 @@ export const BillReconciliationView: React.FC = () => {
 
                       <button
 
+                        onClick={() => handleRejectCandidate(item.candidate_id, item.exception_reason || 'Operator rejected')}
+
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-amber-900/50 text-slate-300 hover:text-amber-300 text-[11px] transition cursor-pointer"
+
+                      >
+
+                        Reject
+
+                      </button>
+
+                      <button
+
                         onClick={() => handleDeleteCandidate(item.candidate_id)}
 
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-900/60 text-slate-400 hover:text-rose-300 text-[11px] transition"
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-900/60 text-slate-400 hover:text-rose-300 text-[11px] transition cursor-pointer"
 
                       >
 
@@ -2888,6 +2998,44 @@ export const BillReconciliationView: React.FC = () => {
         </div>
 
       )}
+
+      {/* Review Queue Edit & Post Modal */}
+
+      <ReviewEditPostModal
+
+        item={editingReviewItem}
+
+        consumers={consumers}
+
+        onClose={() => setEditingReviewItem(null)}
+
+        onCompleted={async (action) => {
+
+          const editedId = editingReviewItem?.candidate_id;
+
+          if (action === 'posted' && editedId) {
+
+            setCandidates((prev) =>
+
+              prev.map((c) =>
+
+                String(c.candidate_id) === String(editedId)
+
+                  ? { ...c, result: 'VERIFIED', detail: `${c.identifier || ''} Verified & Posted` }
+
+                  : c
+
+              )
+
+            );
+
+          }
+
+          await loadTabData(true);
+
+        }}
+
+      />
 
     </div>
 

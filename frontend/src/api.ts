@@ -434,13 +434,18 @@ export const api = {
   getOfficialRegister: (plaza = 'ALL', month = 'ALL', type = 'ALL') =>
     fetchGetJson(buildUrl('/bills/register', { toll_plaza: plaza, bill_month: month, bill_type: type })),
   getReviewQueue: () => fetchGetJson(buildUrl('/bills/review-queue')),
-  postReviewCandidate: (candidateId: string, corrections = {}) =>
-    mutateJson(buildUrl(`/bills/review-queue/${candidateId}/verify-and-post`), {
+  updateReviewCandidate: (candidateId: string, corrections: Record<string, any>) =>
+    mutateJson(buildUrl(`/bills/review-queue/${encodeURIComponent(candidateId)}`), {
+      method: 'PUT',
+      ...jsonBody({ corrections }),
+    }),
+  postReviewCandidate: (candidateId: string, corrections: Record<string, any> = {}) =>
+    mutateJson(buildUrl(`/bills/review-queue/${encodeURIComponent(candidateId)}/verify-and-post`), {
       method: 'POST',
       ...jsonBody({ corrections }),
     }),
   deleteReviewCandidate: (candidateId: string) =>
-    mutateJson(buildUrl(`/bills/review-queue/${candidateId}/delete`), { method: 'POST' }),
+    mutateJson(buildUrl(`/bills/review-queue/${encodeURIComponent(candidateId)}/delete`), { method: 'POST' }),
   voidBill: (billNumber: string, reason = 'Voided by operator') =>
     mutateJson(buildUrl(`/bills/register/${encodeURIComponent(billNumber)}/void`, { reason }), { method: 'POST' }),
   getReceipts: () => fetchGetJson(buildUrl('/bills/receipts')),

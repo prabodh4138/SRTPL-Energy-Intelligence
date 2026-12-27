@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
+import { ReviewEditPostModal } from '../components/ReviewEditPostModal';
 import {
   FileText,
   CreditCard,
@@ -58,6 +59,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
 
   const [consumerModal, setConsumerModal] = useState<{ mode: 'create' | 'edit'; form: Record<string, any> } | null>(null);
   const [budgetModal, setBudgetModal] = useState<Record<string, any> | null>(null);
+  const [reviewEditItem, setReviewEditItem] = useState<any | null>(null);
 
   const [saving, setSaving] = useState(false);
 
@@ -1101,24 +1103,53 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                       <td className="px-4 py-2.5 font-mono text-amber-300">{q.bill_month} · {q.bill_basis}</td>
                       <td className="px-4 py-2.5 text-right font-mono">{fmtMoney(q.amount)}</td>
                       <td className="px-4 py-2.5 text-slate-400">{q.exception_reason}</td>
-                      <td className="px-4 py-2.5 text-right space-x-1.5">
+                      <td className="px-4 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                        <button
+                          onClick={() => setReviewEditItem(q)}
+                          className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 font-semibold cursor-pointer inline-flex items-center gap-1"
+                          title="Edit charges, units, or details before posting"
+                        >
+                          <Edit3 className="w-3 h-3" /> Edit &amp; Post
+                        </button>
                         <button
                           onClick={async () => {
-                            await api.postReviewCandidate(q.candidate_id, {});
-                            notify('success', `Verified & posted #${q.bill_number}`);
-                            loadAll();
+                            try {
+                              await api.postReviewCandidate(q.candidate_id, {});
+                              notify('success', `Verified & posted #${q.bill_number}`);
+                              loadAll();
+                            } catch (err: any) {
+                              notify('error', err?.message || 'Failed to post candidate');
+                            }
                           }}
-                          className="px-2 py-1 rounded-lg bg-emerald-500/20 text-emerald-400 font-semibold cursor-pointer"
+                          className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 font-semibold cursor-pointer"
                         >
                           Approve
                         </button>
                         <button
                           onClick={async () => {
-                            await api.deleteReviewCandidate(q.candidate_id);
-                            notify('success', 'Draft deleted.');
-                            loadAll();
+                            try {
+                              await api.rejectReviewCandidate(q.candidate_id, q.exception_reason || 'Operator rejected');
+                              notify('success', `Moved #${q.bill_number} to Rejected Bucket.`);
+                              loadAll();
+                            } catch (err: any) {
+                              notify('error', err?.message || 'Failed to reject candidate');
+                            }
                           }}
-                          className="px-2 py-1 rounded-lg bg-rose-500/20 text-rose-400 font-semibold cursor-pointer"
+                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 font-semibold cursor-pointer"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          onClick={async () => {
+                            try {
+                              await api.deleteReviewCandidate(q.candidate_id);
+                              notify('success', 'Draft deleted.');
+                              loadAll();
+                            } catch (err: any) {
+                              notify('error', err?.message || 'Failed to delete draft');
+                            }
+                          }}
+                          className="px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-400 font-semibold cursor-pointer"
                         >
                           Delete
                         </button>
@@ -1142,7 +1173,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                     <tr key={r.rejection_id}>
                       <td className="px-4 py-2.5 font-mono text-slate-200">{r.bill_number}</td>
                       <td className="px-4 py-2.5 font-mono text-slate-400">{r.consumer_account_no} · {r.bill_month}</td>
-                      <td className="px-4 py-2.5 text-rose-300">{r.reason}</td>
+                      <td className="px-4 py-2.5 text-rose-300">{r.rejection_reason || r.reason || '—'}</td>
                       <td className="px-4 py-2.5 text-right space-x-2">
                         <button
                           onClick={async () => {
@@ -1795,6 +1826,17 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
           </form>
         </div>
       )}
+
+      {/* REVIEW QUEUE EDIT & POST MODAL */}
+      <ReviewEditPostModal
+        item={reviewEditItem}
+        consumers={consumers}
+        onClose={() => setReviewEditItem(null)}
+        onCompleted={async (_action, message) => {
+          notify('success', message);
+          await loadAll();
+        }}
+      />
     </div>
   );
 };
