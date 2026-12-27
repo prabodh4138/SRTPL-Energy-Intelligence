@@ -1,4 +1,8 @@
-import type { Consumer60AuditResponse, NonMasterDeleteItem } from './types';
+import type {
+  Consumer60AuditResponse,
+  ManualEntryLookupsResponse,
+  NonMasterDeleteItem,
+} from './types';
 
 const isValidHttpUrl = (raw: string): boolean => {
   try {
@@ -662,6 +666,18 @@ export const api = {
 
   getBillByNumber: (billNumber: string) =>
     fetchGetJson(buildUrl(`/bills/register/${encodeURIComponent(billNumber)}`)),
+
+  getManualEntryLookups: (forceRefresh = false): Promise<ManualEntryLookupsResponse> =>
+    fetchGetJson(buildUrl('/bills/manual-entry/lookups'), {
+      bypassCache: forceRefresh,
+      ttlMs: forceRefresh ? 0 : GET_CACHE_TTL_MS,
+    }),
+
+  holdManualEntry: (payload: Record<string, any>) =>
+    mutateJson(buildUrl('/bills/manual-entry/hold'), {
+      method: 'POST',
+      ...jsonBody(payload),
+    }),
 
   createBill: (payload: Record<string, any>) =>
     mutateJson(buildUrl('/bills/register'), {

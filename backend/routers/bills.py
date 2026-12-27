@@ -34,6 +34,8 @@ from core.db_sync import (
     _IN_MEMORY_UPLOADED_BILLS,
     _fetch_all_rows,
     get_all_energy_bills,
+    get_all_payment_receipts,
+    get_authorized_60_consumer_accounts,
     get_official_bill_register,
     get_bill_review_queue,
     save_to_review_queue,
@@ -42,6 +44,7 @@ from core.db_sync import (
     void_posted_bill,
     delete_held_draft,
     get_unposted_extraction_archive,
+    compute_consumer_60_audit_report,
     _CORRECTION_TO_RAW_ALIASES,
     _merge_review_candidate_with_corrections,
     _pick_defined,
@@ -1120,6 +1123,10 @@ class BillCrudPayload(BaseModel):
     cuml_md_kw: float | None = None
     cuml_md_kva: float | None = None
     tariff_category: str | None = None
+    tariff_type: str | None = None
+    consumer_id: str | None = None
+    old_consumer_no: str | None = None
+    meter_rent_count: str | None = None
     division: str | None = None
     sub_division: str | None = None
     section: str | None = None
@@ -1141,6 +1148,12 @@ class BillCrudPayload(BaseModel):
     net_payable_amount_before_rbt_dt_rs: float | None = None
     net_payable_amount_after_rbt_dt_rs: float | None = None
     total_amount_payable: float | None = None
+    cal_energy_charges: float | None = None
+    diff_energy_charges: float | None = None
+    cal_electricity_charges: float | None = None
+    diff_electricity_charges: float | None = None
+    cal_current_total: float | None = None
+    diff_current_total: float | None = None
     verification_status: str | None = None
     source_filename: str | None = None
     is_voided: bool | None = None
@@ -1540,3 +1553,265 @@ def delete_receipt_allocation(allocation_id: str):
     except Exception as exc:
         logger.exception("Failed to delete allocation %s", allocation_id)
         raise HTTPException(status_code=500, detail="Failed to delete allocation from Supabase.") from exc
+
+
+# ---------------------------------------------------------------------------
+# MANUAL ENTRY STUDIO LOOKUPS & HOLD DRAFT ENDPOINTS (BILLS & RECEIPTS)
+# ---------------------------------------------------------------------------
+
+class ManualEntryHoldPayload(BaseModel):
+    item_kind: str = "BILL"
+    consumer_account_no: str | None = None
+    consumer_no: str | None = None
+    bill_number: str | None = None
+    receipt_no: str | None = None
+    bill_month: str | None = None
+    exception_reason: str = "Manually held draft from Manual Entry Studio"
+    model_config = {"extra": "allow"}
+
+
+def _month_sort_desc_key(m: str) -> tuple[int, int, str]:
+    s = _safe_norm_month(m)
+    parts = s.split("/")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        return (int(parts[1]), int(parts[0]), s)
+    return (0, 0, s)
+
+
+@router.get("/manual-entry/lookups")
+def get_manual_entry_lookups():
+    """Return 60-consumer roster, distinct historical dropdown options, consumer auto-fill profiles, and unpaid bills."""
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        f_cons = executor.submit(get_authorized_60_consumer_accounts)
+        f_bills = executor.submit(get_all_energy_bills)
+        f_rcps = executor.submit(get_all_payment_receipts)
+        f_audit = executor.submit(compute_consumer_60_audit_report, "ALL", "ALL", "ALL", True)
+        master_list, _ = f_cons.result()
+        bills_df = f_bills.result()
+        rcps_df = f_rcps.result()
+        audit_rep = f_audit.result()
+
+    def _uniq_col(df: pd.DataFrame | None, col: str, defaults: list[str] | None = None) -> list[str]:
+        vals: set[str] = set(defaults or [])
+        if df is not None and not df.empty and col in df.columns:
+            for x in df[col].dropna():
+                s = str(x).strip()
+                if s and s not in ("None", "nan", "NaN", "—", "-", "UNKNOWN"):
+                    vals.add(s)
+        return sorted(vals)
+
+    # Month dropdown: union of DB months + 2024..2027 standard MM/YYYY list, sorted newest first
+    month_set: set[str] = {
+        f"{m:02d}/{y}" for y in (2024, 2025, 2026, 2027) for m in range(1, 13)
+    }
+    for df_m in (bills_df, rcps_df):
+        if df_m is not None and not df_m.empty and "bill_month" in df_m.columns:
+            for raw_m in df_m["bill_month"].dropna():
+                nm = _safe_norm_month(raw_m)
+                if nm and nm not in ("—", "-", "UNKNOWN"):
+                    month_set.add(nm)
+    bill_months = sorted(month_set, key=_month_sort_desc_key, reverse=True)
+
+    # Build per-consumer latest verified profile for instant form auto-fill
+    consumer_profiles: dict[str, dict[str, Any]] = {}
+    for c in master_list:
+        ac = str(c.get("consumer_account_no") or "").strip()
+        div_short = str(c.get("division_name") or "SED").strip().upper()
+        consumer_profiles[ac] = {
+            "consumer_account_no": ac,
+            "toll_plaza_id": str(c.get("toll_plaza_id") or "TP01").upper(),
+            "bill_type": str(c.get("bill_type") or "LT").upper(),
+            "consumer_scope": str(c.get("consumer_scope") or "HIGHWAY").upper(),
+            "asset_code": str(c.get("asset_code") or ""),
+            "location": str(c.get("location") or ""),
+            "division": div_short,
+            "sub_division": "SDO HIGHWAY",
+            "section": "ESO HIGHWAY",
+            "sanctioned_load_kw": float(_clean_kpi_num(c.get("sanctioned_load_kw"), 10.0)),
+            "tariff_category": "GENERAL PURPOSE >= 110 KVA" if str(c.get("bill_type") or "").upper() == "HT" else "PUBLIC LIGHT",
+            "tariff_type": "HT General Purpose >= 110 kVA (TOD Tariff)" if str(c.get("bill_type") or "").upper() == "HT" else "PUBLIC LIGHT",
+            "contract_demand": "",
+            "meter_sl_no": "",
+            "bill_days": "30/1.0000",
+            "security_deposit": 0.0,
+        }
+
+    if bills_df is not None and not bills_df.empty and "consumer_account_no" in bills_df.columns:
+        work = bills_df.copy()
+        work["_mo_key"] = work["bill_month"].map(_month_sort_desc_key) if "bill_month" in work.columns else ""
+        work = work.sort_values("_mo_key", ascending=False)
+        for row in work.to_dict(orient="records"):
+            ac = str(row.get("consumer_account_no") or "").strip()
+            if ac not in consumer_profiles:
+                continue
+            prof = consumer_profiles[ac]
+            if prof.get("_hydrated"):
+                continue
+            for field in (
+                "tariff_category", "tariff_type", "division", "sub_division", "section",
+                "contract_demand", "meter_sl_no", "bill_days", "consumer_id", "old_consumer_no",
+            ):
+                val = row.get(field)
+                if val is not None and str(val).strip() not in ("", "None", "nan", "—", "-"):
+                    prof[field] = str(val).strip()
+            for nfield in ("sanctioned_load_kw", "security_deposit"):
+                nv = _clean_kpi_num(row.get(nfield), 0.0)
+                if nv > 0:
+                    prof[nfield] = round(nv, 2)
+            prof["latest_bill_month"] = _safe_norm_month(row.get("bill_month") or "")
+            prof["_hydrated"] = True
+
+    for prof in consumer_profiles.values():
+        prof.pop("_hydrated", None)
+
+    sorted_consumers = sorted(
+        master_list,
+        key=lambda x: (
+            str(x.get("toll_plaza_id") or ""),
+            str(x.get("bill_type") or ""),
+            str(x.get("consumer_account_no") or ""),
+        ),
+    )
+
+    unpaid_bills = _clean_records(pd.DataFrame(audit_rep.get("billed_payment_not_done") or []))
+
+    return {
+        "consumers": sorted_consumers,
+        "consumer_profiles": consumer_profiles,
+        "unpaid_bills": unpaid_bills,
+        "dropdowns": {
+            "bill_months": bill_months,
+            "bill_basis": ["ACTUAL", "PROVISIONAL", "AVERAGE"],
+            "toll_plazas": ["TP01", "TP02", "TP03"],
+            "bill_types": ["HT", "LT"],
+            "consumer_scopes": ["PLAZA", "HIGHWAY"],
+            "tariff_categories": _uniq_col(
+                bills_df,
+                "tariff_category",
+                [
+                    "PUBLIC LIGHT",
+                    "PUBLIC LIGHTING",
+                    "GENERAL PURPOSE < 110 KVA",
+                    "GENERAL PURPOSE >70 KVA <110 KVA",
+                    "GENERAL PURPOSE >= 110 KVA",
+                    "SPECIFIED PUBLIC",
+                ],
+            ),
+            "tariff_types": _uniq_col(
+                bills_df,
+                "tariff_type",
+                [
+                    "PUBLIC LIGHT",
+                    "GPS (General Purpose < 110 kVA Tiered Slabs)",
+                    "HT General Purpose >70 to <110 kVA (TOD Tariff)",
+                    "HT General Purpose >= 110 kVA (TOD Tariff)",
+                    "GENERAL PURPOSE >= 110 KVA",
+                ],
+            ),
+            "divisions": _uniq_col(
+                bills_df,
+                "division",
+                ["SED SAMBALPUR", "SED SUNDARGARH", "JED JHARSUGUDA", "RED RAJGANGPUR", "SEED SAMBALPUR", "SED", "JED", "RED", "SEED"],
+            ),
+            "sub_divisions": _uniq_col(
+                bills_df,
+                "sub_division",
+                ["SDO HIGHWAY", "SDO-I SAMBALPUR", "SDO JHARSUGUDA-I", "SDO JHARSUGUDA-II", "SDO KALUNGA", "SDO RENGALI", "SDO SUNDARGARH"],
+            ),
+            "sections": _uniq_col(
+                bills_df,
+                "section",
+                ["ESO HIGHWAY", "ESO BHEDABAHAL", "ESO BARGAON", "ESO BADAGAN", "ESO RENGALI", "ESO SASON", "ESO SARBAHAL"],
+            ),
+            "contract_demands": _uniq_col(
+                bills_df,
+                "contract_demand",
+                ["1 KW", "2 KW", "3 KW", "4 KW", "5 KW", "6 KW", "8 KW", "10 KW", "15 KW", "20 KW", "40 KW", "100 KVA", "120 KVA"],
+            ),
+            "bill_days_options": _uniq_col(
+                bills_df,
+                "bill_days",
+                ["28/1.0000", "29/1.0000", "30/1.0000", "31/1.0000", "32/1.0000", "33/1.0000"],
+            ),
+            "meter_numbers": _uniq_col(bills_df, "meter_sl_no", []),
+            "verification_statuses": ["MANUALLY_VERIFIED", "VERIFIED_MATCH", "CORRECTED"],
+            "payment_types": _uniq_col(
+                rcps_df,
+                "payment_type",
+                ["NEFT", "RTGS", "ONLINE", "UPI", "IMPS", "CHEQUE", "DD", "SD", "CASH"],
+            ),
+            "receipt_categories": _uniq_col(
+                rcps_df,
+                "category",
+                ["PUBLIC LIGHT", "SPECIFIED PUBLIC PURPOSE", "GENERAL PURPOSE < 110 KVA", "GENERAL PURPOSE >= 110 KVA"],
+            ),
+            "consumer_names": _uniq_col(
+                rcps_df,
+                "consumer_name",
+                [
+                    "M/S. L & T SAMBALPUR ROURKELA TOLLWAY LTD",
+                    "M/S. L & T SBP-RKL TOLLWAY LTD",
+                    "L & T SAMBALPUR ROURKELA TOLLWAYS LTD",
+                ],
+            ),
+            "receipt_sources": [
+                "Manual_Entry_UI",
+                "Official_Receipt_Portal",
+                "NEFT_Bank_Statement",
+                "RTGS_Bank_Statement",
+            ],
+        },
+    }
+
+
+@router.post("/manual-entry/hold")
+def hold_manual_entry_draft(payload: ManualEntryHoldPayload):
+    """Hold a manually entered Bill or Payment Receipt draft inside the permanent Review Queue."""
+    raw = payload.model_dump(exclude_none=True)
+    kind = str(payload.item_kind or "BILL").strip().upper()
+    if kind not in ("BILL", "RECEIPT"):
+        raise HTTPException(status_code=400, detail="item_kind must be 'BILL' or 'RECEIPT'.")
+
+    ac_no = str(payload.consumer_account_no or payload.consumer_no or "").strip()
+    if ac_no and not is_authorized_60_consumer(ac_no):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Blocked: Consumer A/C '{ac_no}' is not in the authorized 60 Consumer Master list.",
+        )
+
+    bm_raw = str(payload.bill_month or "").strip()
+    bm_norm = _safe_norm_month(bm_raw) if bm_raw else ""
+    amt = _clean_kpi_num(
+        raw.get("total_amount_payable") if kind == "BILL" else raw.get("amount_paid"),
+        _clean_kpi_num(raw.get("amount"), 0.0),
+    )
+
+    hold_record: dict[str, Any] = {
+        "item_kind": kind,
+        "consumer_account_no": ac_no,
+        "consumer_no": ac_no,
+        "bill_month": bm_norm or bm_raw,
+        "bill_basis": str(raw.get("bill_basis") or "ACTUAL").strip().upper(),
+        "toll_plaza_id": str(raw.get("toll_plaza_id") or "").strip().upper(),
+        "bill_type": str(raw.get("bill_type") or "").strip().upper(),
+        "amount": round(amt, 2),
+        "exception_reason": str(payload.exception_reason or "Manually held draft from Manual Entry Studio"),
+        "hold_reason_code": "MANUAL_ENTRY_HOLD",
+        "source_filename": str(raw.get("source_filename") or raw.get("source_pdf") or "Manual_Entry_UI"),
+        "raw_payload": {**raw, "item_kind": kind, "bill_month": bm_norm or bm_raw},
+    }
+    if kind == "RECEIPT":
+        hold_record["receipt_no"] = str(payload.receipt_no or "").strip()
+        hold_record["amount_paid"] = round(amt, 2)
+        hold_record["payment_type"] = str(raw.get("payment_type") or "ONLINE").strip().upper()
+        hold_record["collections_date"] = str(raw.get("collections_date") or "").strip()
+        hold_record["transaction_id"] = str(raw.get("transaction_id") or "").strip()
+        hold_record["consumer_name"] = str(raw.get("consumer_name") or "").strip()
+        hold_record["category"] = str(raw.get("category") or "").strip()
+    else:
+        hold_record["bill_number"] = str(payload.bill_number or "").strip()
+
+    res = save_to_review_queue(hold_record, prevent_duplicates=False)
+    ident = hold_record.get("receipt_no") or hold_record.get("bill_number") or res.get("candidate_id") or "DRAFT"
+    log_audit_event("MANUAL_ENTRY_HELD", f"Manual {kind} {ident} saved to Hold & Review Bucket", kind, str(ident), "HELD")
+    return {"status": "HELD", "candidate_id": res.get("candidate_id"), "item_kind": kind, "cloud_synced": True}

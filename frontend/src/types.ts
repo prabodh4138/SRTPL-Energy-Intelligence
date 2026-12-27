@@ -294,3 +294,38 @@ export interface Consumer60AuditResponse {
     total_pending_amount: number;
   };
 }
+
+export interface ManualEntryLookupsResponse {
+  consumers: Array<{
+    consumer_account_no: string;
+    toll_plaza_id: string;
+    bill_type: string;
+    consumer_scope?: string;
+    asset_code?: string;
+    location?: string;
+    division_name?: string;
+    sanctioned_load_kw?: number;
+  }>;
+  consumer_profiles: Record<string, Record<string, any>>;
+  unpaid_bills: Consumer60BilledItem[];
+  dropdowns: {
+    bill_months: string[];
+    bill_basis: string[];
+    toll_plazas: string[];
+    bill_types: string[];
+    consumer_scopes: string[];
+    tariff_categories: string[];
+    tariff_types: string[];
+    divisions: string[];
+    sub_divisions: string[];
+    sections: string[];
+    contract_demands: string[];
+    bill_days_options: string[];
+    meter_numbers: string[];
+    verification_statuses: string[];
+    payment_types: string[];
+    receipt_categories: string[];
+    consumer_names: string[];
+    receipt_sources: string[];
+  };
+}

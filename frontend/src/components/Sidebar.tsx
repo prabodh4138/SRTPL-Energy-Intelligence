@@ -8,12 +8,14 @@ import {
   ReceiptText,
   X,
   ShieldCheck,
+  ClipboardPlus,
 } from 'lucide-react';
 
 export type ModuleKey =
   | 'bill-analytics'
   | 'bills-crud'
   | 'consumer-60-audit'
+  | 'manual-entry'
   | 'bills'
   | 'reports'
   | 'dashboard'
@@ -30,6 +32,7 @@ export const BILLING_MODULES: { id: ModuleKey; label: string; number: string; ic
   { id: 'bill-analytics', label: 'Bill Analytics Dashboard', number: '1', icon: BarChart3 },
   { id: 'bills-crud', label: 'Bills & Receipts CRUD', number: '2', icon: Edit3 },
   { id: 'consumer-60-audit', label: '60 Consumers Audit', number: '3', icon: ShieldCheck },
+  { id: 'manual-entry', label: 'Manual Bill & Receipt Entry', number: '4', icon: ClipboardPlus },
 ];
 
 export const PROTECTED_MODULES: { id: ModuleKey; label: string; tag: string; icon: React.FC<{ className?: string }> }[] = [

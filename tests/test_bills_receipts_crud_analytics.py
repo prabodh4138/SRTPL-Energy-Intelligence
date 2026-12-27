@@ -972,3 +972,83 @@ def test_delete_non_master_consumer_records_cleanup_api():
         assert len(archived) == 2
         assert all(item["disp"] == "NON_MASTER_DELETED" for item in archived)
 
+
+def test_manual_entry_lookups_and_hold_draft_mocked():
+    """Verify Manual Entry Studio lookups (60 consumers + profiles + dropdowns) and hold draft API."""
+    import pandas as pd
+    from core.db_sync import get_authorized_60_consumer_accounts
+
+    master_list, _ = get_authorized_60_consumer_accounts()
+    valid_ac = master_list[0]["consumer_account_no"]
+
+    fake_bills_df = pd.DataFrame([
+        {
+            "bill_number": "MAN-HIST-1",
+            "consumer_account_no": valid_ac,
+            "bill_month": "10/2026",
+            "tariff_category": "GENERAL PURPOSE >= 110 KVA",
+            "tariff_type": "HT General Purpose >= 110 kVA (TOD Tariff)",
+            "division": "SED SAMBALPUR",
+            "sub_division": "SDO HIGHWAY",
+            "section": "ESO BHEDABAHAL",
+            "contract_demand": "120 KVA",
+            "meter_sl_no": "MTR-9911",
+            "bill_days": "31/1.0000",
+            "sanctioned_load_kw": 120.0,
+            "security_deposit": 50000.0,
+        }
+    ])
+    fake_rcps_df = pd.DataFrame([
+        {
+            "receipt_no": "RCP-HIST-1",
+            "consumer_no": valid_ac,
+            "bill_month": "10/2026",
+            "payment_type": "RTGS",
+            "category": "SPECIFIED PUBLIC PURPOSE",
+            "consumer_name": "M/S. L & T SAMBALPUR ROURKELA TOLLWAY LTD",
+        }
+    ])
+    fake_audit = {"billed_payment_not_done": [{"consumer_account_no": valid_ac, "bill_month": "10/2026", "bill_number": "MAN-HIST-1", "outstanding_balance": 45000.0}]}
+
+    with patch("backend.routers.bills.get_all_energy_bills", return_value=fake_bills_df), \
+         patch("backend.routers.bills.get_all_payment_receipts", return_value=fake_rcps_df), \
+         patch("backend.routers.bills.compute_consumer_60_audit_report", return_value=fake_audit):
+        client = TestClient(app)
+        r_lk = client.get("/api/bills/manual-entry/lookups")
+        assert r_lk.status_code == 200
+        body = r_lk.json()
+        assert len(body["consumers"]) == 60
+        assert valid_ac in body["consumer_profiles"]
+        prof = body["consumer_profiles"][valid_ac]
+        assert prof["contract_demand"] == "120 KVA"
+        assert prof["meter_sl_no"] == "MTR-9911"
+        assert "10/2026" in body["dropdowns"]["bill_months"]
+        assert "RTGS" in body["dropdowns"]["payment_types"]
+        assert "ESO BHEDABAHAL" in body["dropdowns"]["sections"]
+        assert len(body["unpaid_bills"]) == 1
+
+    # Hold manual bill & receipt drafts (and enforce 403 on non-60 consumer)
+    held_items: list[dict] = []
+    with patch("backend.routers.bills.save_to_review_queue", side_effect=lambda rec, **kw: (held_items.append(rec), {"status": "SUCCESS", "candidate_id": f"cid-{len(held_items)}"})[1]), \
+         patch("backend.routers.bills.log_audit_event"):
+        r_hb = client.post(
+            "/api/bills/manual-entry/hold",
+            json={"item_kind": "BILL", "consumer_account_no": valid_ac, "bill_month": "11/2026", "bill_number": "MAN-B-1", "total_amount_payable": 18250.0},
+        )
+        assert r_hb.status_code == 200
+        assert r_hb.json()["status"] == "HELD"
+
+        r_hr = client.post(
+            "/api/bills/manual-entry/hold",
+            json={"item_kind": "RECEIPT", "consumer_no": valid_ac, "bill_month": "11/2026", "receipt_no": "MAN-R-1", "amount_paid": 18250.0, "payment_type": "NEFT"},
+        )
+        assert r_hr.status_code == 200
+        assert r_hr.json()["item_kind"] == "RECEIPT"
+        assert len(held_items) == 2
+
+        r_block = client.post(
+            "/api/bills/manual-entry/hold",
+            json={"item_kind": "BILL", "consumer_account_no": "999000000999", "bill_month": "11/2026", "bill_number": "MAN-ROGUE"},
+        )
+        assert r_block.status_code == 403
+

@@ -12,6 +12,9 @@ const BillsReceiptsCrudView = lazy(() =>
 const Consumer60AuditView = lazy(() =>
   import('./pages/Consumer60AuditView').then((m) => ({ default: m.Consumer60AuditView }))
 );
+const ManualEntryView = lazy(() =>
+  import('./pages/ManualEntryView').then((m) => ({ default: m.ManualEntryView }))
+);
 
 // Preserved & Protected Modules (Untouched files, lazy-loaded for fast startup)
 const DashboardView = lazy(() =>
@@ -29,6 +32,7 @@ const ReportsView = lazy(() =>
 
 import {
   BarChart3,
+  ClipboardPlus,
   Edit3,
   FileCheck2,
   LayoutDashboard,
@@ -84,6 +88,9 @@ export function App() {
               <BillsReceiptsCrudView initialTab={crudInitialTab} />
             )}
             {activeModule === 'consumer-60-audit' && <Consumer60AuditView />}
+            {activeModule === 'manual-entry' && (
+              <ManualEntryView onNavigateToCrud={navigateToCrud} />
+            )}
 
             {/* Protected Modules (Preserved & Accessible) */}
             {activeModule === 'bills' && <BillReconciliationView />}
@@ -151,6 +158,24 @@ export function App() {
             <ShieldCheck className="w-4 h-4" />
           </div>
           <span>60 Audit</span>
+        </button>
+
+        <button
+          onClick={() => setActiveModule('manual-entry')}
+          className={`flex flex-col items-center gap-1 py-1 px-2 rounded-xl text-[10px] font-semibold transition ${
+            activeModule === 'manual-entry'
+              ? 'text-emerald-400 font-bold'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <div
+            className={`p-1 rounded-lg ${
+              activeModule === 'manual-entry' ? 'bg-emerald-500/20 text-emerald-400' : ''
+            }`}
+          >
+            <ClipboardPlus className="w-4 h-4" />
+          </div>
+          <span>Entry</span>
         </button>
 
         <button
