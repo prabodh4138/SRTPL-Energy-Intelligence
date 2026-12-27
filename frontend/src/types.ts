@@ -329,3 +329,97 @@ export interface ManualEntryLookupsResponse {
     receipt_sources: string[];
   };
 }
+
+export interface MonthlyWholeStatusItem {
+  bill_month: string;
+  regular_target: number;
+  regular_billed: number;
+  regular_paid: number;
+  regular_unpaid: number;
+  regular_partial: number;
+  regular_gen_pending: number;
+  regular_billed_amount: number;
+  regular_paid_amount: number;
+  regular_outstanding_amount: number;
+  regular_clearance_pct: number;
+  irregular_target: number;
+  irregular_billed: number;
+  irregular_paid: number;
+  irregular_unpaid: number;
+  irregular_negative_count: number;
+  irregular_gen_pending: number;
+  irregular_billed_amount: number;
+  irregular_paid_amount: number;
+  irregular_outstanding_amount: number;
+  whole_month_status: string;
+  whole_month_note: string;
+}
+
+export interface ConsumerGridMonthCell {
+  status: 'PAID' | 'UNPAID' | 'PARTIAL' | 'NEGATIVE' | 'GEN_PENDING' | string;
+  bill_number: string;
+  billed: number;
+  paid: number;
+  pending: number;
+}
+
+export interface RegularIrregularConsumerSummary {
+  consumer_account_no: string;
+  toll_plaza_id: string;
+  bill_type: string;
+  consumer_scope: string;
+  asset_code: string;
+  location: string;
+  division_name: string;
+  sanctioned_load_kw: number;
+  billing_regularity: 'REGULAR' | 'IRREGULAR' | string;
+  regularity_reason: string;
+  months_billed: number;
+  months_paid: number;
+  months_unpaid: number;
+  months_partial: number;
+  months_negative: number;
+  months_gen_pending: number;
+  total_active_months: number;
+  last_billed_month: string;
+  total_billed_amount: number;
+  total_paid_amount: number;
+  total_outstanding_amount: number;
+  irregular_diagnosis?: string;
+  month_statuses?: Record<string, ConsumerGridMonthCell>;
+}
+
+export interface RegularIrregularAuditResponse {
+  status: string;
+  selected_month: string;
+  latest_month: string;
+  regularity_filter: string;
+  available_months: string[];
+  active_months: string[];
+  monthly_whole_status: MonthlyWholeStatusItem[];
+  regular_pay_pending: any[];
+  regular_gen_pending: any[];
+  regular_paid: any[];
+  irregular_consumers_summary: RegularIrregularConsumerSummary[];
+  irregular_bill_records: any[];
+  consumer_grid: RegularIrregularConsumerSummary[];
+  classification_list: RegularIrregularConsumerSummary[];
+  kpis: {
+    total_master: number;
+    regular_count: number;
+    irregular_count: number;
+    active_months_count: number;
+    cleared_regular_months_count: number;
+    regular_paid_count: number;
+    regular_pay_pending_count: number;
+    regular_gen_pending_count: number;
+    regular_pending_amount: number;
+    regular_billed_amount: number;
+    regular_paid_amount: number;
+    irregular_billed_rows_count: number;
+    irregular_negative_bills_count: number;
+    irregular_unpaid_count: number;
+    irregular_dormant_consumers_count: number;
+    irregular_billed_amount: number;
+  };
+}

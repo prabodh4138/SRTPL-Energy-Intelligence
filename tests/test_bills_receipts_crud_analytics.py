@@ -1052,3 +1052,123 @@ def test_manual_entry_lookups_and_hold_draft_mocked():
         )
         assert r_block.status_code == 403
 
+
+def test_regular_vs_irregular_whole_month_audit_and_excel_mocked():
+    """Verify Regular (52) vs Irregular (8) whole-month audit, negative credit flagging, classification toggle, and Excel."""
+    import io
+    import pandas as pd
+    import openpyxl
+    from core.db_sync import _DEFAULT_IRREGULAR_8_CONSUMERS, DEFAULT_CONSUMER_ACCOUNTS
+
+    assert len(_DEFAULT_IRREGULAR_8_CONSUMERS) == 8
+    regular_52_acs = [
+        c["consumer_account_no"]
+        for c in DEFAULT_CONSUMER_ACCOUNTS
+        if c["consumer_account_no"] not in _DEFAULT_IRREGULAR_8_CONSUMERS
+    ]
+    assert len(regular_52_acs) == 52
+
+    # Build 11/2026 where all 52 regular consumers are PAID, plus 10/2026 with 1 unpaid & 51 gen pending,
+    # and a negative credit bill on irregular consumer 411734021695
+    rows = []
+    for idx, ac in enumerate(regular_52_acs):
+        rows.append({
+            "bill_number": f"REG-1126-{idx}",
+            "consumer_account_no": ac,
+            "bill_month": "11/2026",
+            "toll_plaza_id": "TP01",
+            "bill_type": "LT",
+            "total_amount_payable": 10000.0,
+            "amount_paid": 10000.0,
+            "receipt_no": f"RCP-1126-{idx}",
+        })
+    rows.append({
+        "bill_number": "REG-1026-UNPAID",
+        "consumer_account_no": regular_52_acs[0],
+        "bill_month": "10/2026",
+        "toll_plaza_id": "TP01",
+        "bill_type": "HT",
+        "total_amount_payable": 50000.0,
+        "amount_paid": 0.0,
+        "receipt_no": "",
+    })
+    rows.append({
+        "bill_number": "IRREG-NEG-1",
+        "consumer_account_no": "411734021695",
+        "bill_month": "10/2026",
+        "toll_plaza_id": "TP01",
+        "bill_type": "LT",
+        "total_amount_payable": -450.0,
+        "amount_paid": 0.0,
+        "receipt_no": "",
+    })
+    fake_merged = pd.DataFrame(rows)
+    fake_cons_df = pd.DataFrame(DEFAULT_CONSUMER_ACCOUNTS)
+
+    with patch("core.db_sync.get_all_consumer_accounts", return_value=fake_cons_df), \
+         patch("core.db_sync.get_merged_bill_receipt_reconciliation", return_value=fake_merged):
+        client = TestClient(app)
+
+        r = client.get("/api/reports/regular-irregular-audit?bill_month=ALL")
+        assert r.status_code == 200
+        body = r.json()
+        k = body["kpis"]
+        assert k["regular_count"] == 52
+        assert k["irregular_count"] == 8
+        assert k["cleared_regular_months_count"] == 1
+        assert k["regular_pay_pending_count"] == 1
+        assert k["regular_gen_pending_count"] == 51
+        assert k["irregular_negative_bills_count"] == 1
+        assert k["irregular_dormant_consumers_count"] == 7
+
+        nov_row = next(m for m in body["monthly_whole_status"] if m["bill_month"] == "11/2026")
+        assert nov_row["whole_month_status"] == "100% REGULAR CLEARED"
+        assert nov_row["regular_paid"] == 52
+        assert nov_row["regular_gen_pending"] == 0
+
+        oct_row = next(m for m in body["monthly_whole_status"] if m["bill_month"] == "10/2026")
+        assert oct_row["whole_month_status"] == "ACTION NEEDED"
+        assert oct_row["irregular_negative_count"] == 1
+
+        irreg_411 = next(x for x in body["irregular_consumers_summary"] if x["consumer_account_no"] == "411734021695")
+        assert irreg_411["months_negative"] == 1
+        assert "NEGATIVE" in irreg_411["irregular_diagnosis"]
+
+        r_xl = client.get("/api/reports/regular-irregular-audit-excel?bill_month=ALL")
+        assert r_xl.status_code == 200
+        wb = openpyxl.load_workbook(io.BytesIO(r_xl.content))
+        assert wb.sheetnames == [
+            "1_Whole_Month_Status",
+            "2_Regular_Pay_Pending",
+            "3_Regular_Gen_Pending",
+            "4_Irregular_Meters_8",
+            "5_Irregular_Bill_History",
+            "6_Whole_Month_Grid",
+            "7_Classification_60",
+        ]
+
+    # Classification endpoint validation & Supabase update mock
+    sb_mock = MagicMock()
+    sb_mock.schema.return_value.table.return_value.update.return_value.eq.return_value.execute.return_value = MagicMock(
+        data=[{"consumer_account_no": "411734021695", "billing_regularity": "REGULAR"}]
+    )
+    with patch("core.db_sync.get_supabase_client", return_value=sb_mock), \
+         patch("core.db_sync.invalidate_db_caches"), \
+         patch("core.db_sync.log_audit_event"):
+        r_bad = client.post(
+            "/api/reports/regular-irregular-audit/classify",
+            json={"consumer_account_no": "411734021695", "billing_regularity": "INVALID"},
+        )
+        assert r_bad.status_code == 400
+
+        r_ok = client.post(
+            "/api/reports/regular-irregular-audit/classify",
+            json={
+                "consumer_account_no": "411734021695",
+                "billing_regularity": "REGULAR",
+                "regularity_reason": "Reactivated VMS meter",
+            },
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["billing_regularity"] == "REGULAR"
+

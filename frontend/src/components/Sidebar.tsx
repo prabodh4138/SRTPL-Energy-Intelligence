@@ -9,6 +9,7 @@ import {
   X,
   ShieldCheck,
   ClipboardPlus,
+  Layers,
 } from 'lucide-react';
 
 export type ModuleKey =
@@ -16,6 +17,7 @@ export type ModuleKey =
   | 'bills-crud'
   | 'consumer-60-audit'
   | 'manual-entry'
+  | 'regular-irregular-audit'
   | 'bills'
   | 'reports'
   | 'dashboard'
@@ -33,6 +35,7 @@ export const BILLING_MODULES: { id: ModuleKey; label: string; number: string; ic
   { id: 'bills-crud', label: 'Bills & Receipts CRUD', number: '2', icon: Edit3 },
   { id: 'consumer-60-audit', label: '60 Consumers Audit', number: '3', icon: ShieldCheck },
   { id: 'manual-entry', label: 'Manual Bill & Receipt Entry', number: '4', icon: ClipboardPlus },
+  { id: 'regular-irregular-audit', label: 'Regular vs Irregular Audit', number: '5', icon: Layers },
 ];
 
 export const PROTECTED_MODULES: { id: ModuleKey; label: string; tag: string; icon: React.FC<{ className?: string }> }[] = [

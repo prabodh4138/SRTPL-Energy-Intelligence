@@ -2127,6 +2127,36 @@ _AUTHORIZED_60_CONSUMER_SET: frozenset[str] = frozenset(
     if str(c.get("consumer_account_no") or "").strip()
 )
 
+_DEFAULT_IRREGULAR_8_CONSUMERS: frozenset[str] = frozenset({
+    "411734021695",
+    "413511052004",
+    "413526031772",
+    "416335112157",
+    "812001070027",
+    "812121032098",
+    "812124041064",
+    "813414012506",
+})
+
+
+def _normalize_consumer_regularity(rec: dict[str, Any]) -> dict[str, Any]:
+    """Attach authoritative REGULAR / IRREGULAR audit classification without mutating caller dicts."""
+    out = dict(rec)
+    ac = str(out.get("consumer_account_no") or "").strip()
+    raw_reg = str(out.get("billing_regularity") or "").strip().upper()
+    if raw_reg in ("REGULAR", "IRREGULAR"):
+        reg = raw_reg
+    else:
+        reg = "IRREGULAR" if ac in _DEFAULT_IRREGULAR_8_CONSUMERS else "REGULAR"
+    out["billing_regularity"] = reg
+    if not str(out.get("regularity_reason") or "").strip():
+        out["regularity_reason"] = (
+            "Late/irregular bill, negative credit, or meter not in active use"
+            if reg == "IRREGULAR"
+            else "Active regular monthly billed consumer"
+        )
+    return out
+
 
 def get_authorized_60_consumer_accounts() -> tuple[list[dict[str, Any]], set[str]]:
     """Return the exact 60 authoritative consumer accounts and their ID set."""
@@ -2136,11 +2166,11 @@ def get_authorized_60_consumer_accounts() -> tuple[list[dict[str, Any]], set[str
         for rec in live_df.to_dict(orient="records"):
             ac = str(rec.get("consumer_account_no") or "").strip()
             if ac in _AUTHORIZED_60_CONSUMER_SET and ac not in by_ac:
-                by_ac[ac] = dict(rec)
+                by_ac[ac] = _normalize_consumer_regularity(rec)
     for rec in DEFAULT_CONSUMER_ACCOUNTS:
         ac = str(rec.get("consumer_account_no") or "").strip()
         if ac in _AUTHORIZED_60_CONSUMER_SET and ac not in by_ac:
-            by_ac[ac] = dict(rec)
+            by_ac[ac] = _normalize_consumer_regularity(rec)
     ordered = sorted(
         by_ac.values(),
         key=lambda r: (
@@ -9815,5 +9845,473 @@ def compute_consumer_60_audit_report(
             "total_billed_amount": round(sum(x["total_billed_amount"] for x in all_monthly_summary), 2),
             "total_paid_amount": round(sum(x["total_paid_amount"] for x in all_monthly_summary), 2),
             "total_pending_amount": round(sum(x["total_amount_payable"] - x["amount_paid"] for x in billed_payment_not_done), 2),
+        },
+    }
+
+
+def update_consumer_billing_regularity(
+    consumer_account_no: str,
+    billing_regularity: str,
+    regularity_reason: str = "",
+    actor: str = "Admin",
+) -> dict[str, Any]:
+    """Update a consumer's REGULAR / IRREGULAR audit classification permanently in Supabase."""
+    ac = str(consumer_account_no or "").strip()
+    if ac not in _AUTHORIZED_60_CONSUMER_SET:
+        return {"status": "ERROR", "message": f"Consumer A/C '{ac}' is not in the 60 Consumer Master list."}
+    reg = str(billing_regularity or "").strip().upper()
+    if reg not in ("REGULAR", "IRREGULAR"):
+        return {"status": "ERROR", "message": "billing_regularity must be 'REGULAR' or 'IRREGULAR'."}
+
+    clean_reason = str(regularity_reason or "").strip() or (
+        "Late/irregular bill, negative credit, or meter not in active use"
+        if reg == "IRREGULAR"
+        else "Active regular monthly billed consumer"
+    )
+    patch = {
+        "billing_regularity": reg,
+        "regularity_reason": clean_reason,
+    }
+
+    client = get_supabase_client()
+    cloud_synced = False
+    cloud_error = None
+    if client:
+        for schema_name, tbl_name in (("energy_master", "consumer_account"), ("public", "consumer_account")):
+            try:
+                q = client.schema(schema_name).table(tbl_name) if schema_name != "public" else client.table(tbl_name)
+                upd = q.update(patch).eq("consumer_account_no", ac).execute()
+                if upd.data:
+                    cloud_synced = True
+                    break
+            except Exception as exc:
+                cloud_error = str(exc)
+
+    if "custom_consumer_accounts" in st.session_state and isinstance(st.session_state["custom_consumer_accounts"], list):
+        for row in st.session_state["custom_consumer_accounts"]:
+            if str(row.get("consumer_account_no") or "").strip() == ac:
+                row["billing_regularity"] = reg
+                row["regularity_reason"] = clean_reason
+
+    invalidate_db_caches("consumers", "bills")
+    log_audit_event(
+        "CONSUMER_REGULARITY_UPDATED",
+        f"Consumer {ac} marked {reg} by {actor}: {clean_reason}",
+        "CONSUMER",
+        ac,
+        reg,
+    )
+    if client and not cloud_synced:
+        return {"status": "ERROR", "message": cloud_error or f"Could not update {ac} in Supabase."}
+    return {
+        "status": "SUCCESS",
+        "consumer_account_no": ac,
+        "billing_regularity": reg,
+        "regularity_reason": clean_reason,
+        "cloud_synced": cloud_synced,
+    }
+
+
+def compute_regular_irregular_audit_report(
+    bill_month: str = "ALL",
+    toll_plaza: str = "ALL",
+    bill_type: str = "ALL",
+    regularity: str = "ALL",
+    include_partial: bool = False,
+    search: str = "",
+) -> dict[str, Any]:
+    """Compute Whole-Month Audit separating Regular (52) vs Irregular/Less-Important (8) consumers."""
+    master_list, master_set = get_authorized_60_consumer_accounts()
+    p_filter = str(toll_plaza or "ALL").strip().upper()
+    t_filter = str(bill_type or "ALL").strip().upper()
+    reg_filter = str(regularity or "ALL").strip().upper()
+    m_filter = _safe_norm_month(bill_month) if (bill_month and str(bill_month).strip().upper() != "ALL") else "ALL"
+    search_q = str(search or "").strip().lower()
+
+    scoped_all = [
+        c for c in master_list
+        if (p_filter == "ALL" or str(c.get("toll_plaza_id") or "").upper() == p_filter)
+        and (t_filter == "ALL" or str(c.get("bill_type") or "").upper() == t_filter)
+    ]
+    regular_consumers = [c for c in scoped_all if c.get("billing_regularity") != "IRREGULAR"]
+    irregular_consumers = [c for c in scoped_all if c.get("billing_regularity") == "IRREGULAR"]
+    regular_set = {str(c.get("consumer_account_no") or "").strip() for c in regular_consumers}
+    irregular_set = {str(c.get("consumer_account_no") or "").strip() for c in irregular_consumers}
+    scoped_map = {str(c.get("consumer_account_no") or "").strip(): c for c in scoped_all}
+
+    target_consumers = [
+        c for c in scoped_all
+        if reg_filter == "ALL" or str(c.get("billing_regularity") or "REGULAR") == reg_filter
+    ]
+
+    merged_df = get_merged_bill_receipt_reconciliation()
+
+    def _m_sort(m: Any) -> tuple[int, int, str]:
+        s = _safe_norm_month(m)
+        parts = s.split("/")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return (int(parts[1]), int(parts[0]), s)
+        return (0, 0, s)
+
+    month_consumer_rows: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    all_months_set: set[str] = set()
+
+    if merged_df is not None and not merged_df.empty:
+        for raw in merged_df.to_dict(orient="records"):
+            b_no = str(raw.get("bill_number") or "").strip()
+            if not b_no or b_no in ("—", "-", "?"):
+                continue
+            norm_m = _safe_norm_month(raw.get("bill_month") or "")
+            if not norm_m or norm_m in ("—", "-", "?"):
+                continue
+            ac = str(raw.get("consumer_account_no") or "").strip()
+            all_months_set.add(norm_m)
+            if ac not in master_set or ac not in scoped_map:
+                continue
+            month_consumer_rows.setdefault(norm_m, {}).setdefault(ac, []).append(raw)
+
+    sorted_months = sorted(all_months_set, key=_m_sort, reverse=True)
+    latest_month = sorted_months[0] if sorted_months else ""
+    active_months = sorted_months if m_filter == "ALL" else [m_filter]
+
+    def _classify_rows(rows_list: list[dict[str, Any]]) -> tuple[float, float, float, str, bool]:
+        tot_billed = round(sum(_clean_kpi_num(x.get("total_amount_payable")) for x in rows_list), 2)
+        tot_paid = round(sum(_clean_kpi_num(x.get("amount_paid")) for x in rows_list), 2)
+        has_negative = tot_billed < 0 or any(_clean_kpi_num(x.get("total_amount_payable")) < 0 for x in rows_list)
+        if tot_billed < 0:
+            return tot_billed, tot_paid, 0.0, "NEGATIVE", True
+        tot_out = round(max(0.0, tot_billed - tot_paid), 2)
+        if tot_out <= 1.0 and tot_paid > 0.0:
+            return tot_billed, tot_paid, tot_out, "PAID", has_negative
+        if tot_paid > 0.0:
+            return tot_billed, tot_paid, tot_out, "PARTIAL", has_negative
+        return tot_billed, tot_paid, tot_out, "UNPAID", has_negative
+
+    monthly_whole_status: list[dict[str, Any]] = []
+    regular_pay_pending: list[dict[str, Any]] = []
+    regular_gen_pending: list[dict[str, Any]] = []
+    regular_paid: list[dict[str, Any]] = []
+    irregular_bill_records: list[dict[str, Any]] = []
+
+    reg_target = len(regular_set)
+    irreg_target = len(irregular_set)
+
+    for mo in active_months:
+        by_ac = month_consumer_rows.get(mo, {})
+
+        reg_billed_cnt = 0
+        reg_paid_cnt = 0
+        reg_unpaid_cnt = 0
+        reg_partial_cnt = 0
+        reg_billed_amt = 0.0
+        reg_paid_amt = 0.0
+        reg_out_amt = 0.0
+
+        irreg_billed_cnt = 0
+        irreg_paid_cnt = 0
+        irreg_unpaid_cnt = 0
+        irreg_neg_cnt = 0
+        irreg_billed_amt = 0.0
+        irreg_paid_amt = 0.0
+        irreg_out_amt = 0.0
+
+        for meta in scoped_all:
+            ac = str(meta.get("consumer_account_no") or "").strip()
+            is_irreg = ac in irregular_set
+            rows_list = by_ac.get(ac)
+
+            if not rows_list:
+                if not is_irreg and reg_filter in ("ALL", "REGULAR"):
+                    regular_gen_pending.append({
+                        "consumer_account_no": ac,
+                        "bill_month": mo,
+                        "toll_plaza_id": str(meta.get("toll_plaza_id") or "TP01"),
+                        "bill_type": str(meta.get("bill_type") or "LT"),
+                        "consumer_scope": str(meta.get("consumer_scope") or "HIGHWAY"),
+                        "asset_code": str(meta.get("asset_code") or "—"),
+                        "location": str(meta.get("location") or "—"),
+                        "division_name": str(meta.get("division_name") or "SED"),
+                        "sanctioned_load_kw": float(_clean_kpi_num(meta.get("sanctioned_load_kw"), 10.0)),
+                        "billing_regularity": "REGULAR",
+                        "pending_type": "BILL GENERATION PENDING",
+                    })
+                continue
+
+            tot_billed, tot_paid, tot_out, c_stat, has_neg = _classify_rows(rows_list)
+            primary = rows_list[0]
+            bill_nums = ", ".join(dict.fromkeys(str(x.get("bill_number") or "").strip() for x in rows_list if x.get("bill_number")))
+            rec_nums = ", ".join(dict.fromkeys(str(x.get("receipt_no") or "").strip() for x in rows_list if x.get("receipt_no")))
+            entry = {
+                "consumer_account_no": ac,
+                "bill_month": mo,
+                "bill_number": bill_nums,
+                "receipt_no": rec_nums or "—",
+                "toll_plaza_id": str(meta.get("toll_plaza_id") or primary.get("toll_plaza_id") or "TP01"),
+                "bill_type": str(meta.get("bill_type") or primary.get("bill_type") or "LT"),
+                "consumer_scope": str(meta.get("consumer_scope") or primary.get("consumer_scope") or "HIGHWAY"),
+                "asset_code": str(meta.get("asset_code") or "—"),
+                "location": str(meta.get("location") or "—"),
+                "division_name": str(meta.get("division_name") or "SED"),
+                "bill_issue_date": str(primary.get("bill_issue_date") or "—"),
+                "due_date": str(primary.get("due_date") or "—"),
+                "collections_date": str(primary.get("collections_date") or "—"),
+                "payment_type": str(primary.get("payment_type") or "—"),
+                "total_amount_payable": tot_billed,
+                "amount_paid": tot_paid,
+                "outstanding_balance": tot_out,
+                "payment_status": c_stat,
+                "billing_regularity": "IRREGULAR" if is_irreg else "REGULAR",
+                "regularity_reason": str(meta.get("regularity_reason") or ""),
+            }
+
+            if is_irreg:
+                irreg_billed_cnt += 1
+                irreg_billed_amt += tot_billed
+                irreg_paid_amt += tot_paid
+                irreg_out_amt += tot_out
+                if has_neg:
+                    irreg_neg_cnt += 1
+                if c_stat == "PAID":
+                    irreg_paid_cnt += 1
+                elif c_stat in ("UNPAID", "NEGATIVE"):
+                    irreg_unpaid_cnt += 1
+                if reg_filter in ("ALL", "IRREGULAR"):
+                    irregular_bill_records.append(entry)
+            else:
+                reg_billed_cnt += 1
+                reg_billed_amt += tot_billed
+                reg_paid_amt += tot_paid
+                reg_out_amt += tot_out
+                if c_stat == "PAID":
+                    reg_paid_cnt += 1
+                    if reg_filter in ("ALL", "REGULAR"):
+                        regular_paid.append(entry)
+                elif c_stat == "PARTIAL":
+                    reg_partial_cnt += 1
+                    if include_partial and reg_filter in ("ALL", "REGULAR"):
+                        regular_pay_pending.append(entry)
+                else:
+                    reg_unpaid_cnt += 1
+                    if reg_filter in ("ALL", "REGULAR"):
+                        regular_pay_pending.append(entry)
+
+        reg_gen_pend_cnt = max(0, reg_target - reg_billed_cnt)
+        irreg_gen_pend_cnt = max(0, irreg_target - irreg_billed_cnt)
+        if reg_target > 0 and reg_gen_pend_cnt == 0 and reg_unpaid_cnt == 0 and reg_partial_cnt == 0:
+            w_status = "100% REGULAR CLEARED"
+            w_note = f"All {reg_target} Regular bills issued & paid"
+        elif reg_gen_pend_cnt == 0 and reg_unpaid_cnt == 0:
+            w_status = "REGULAR BILLED · PARTIAL BAL"
+            w_note = f"0 unpaid · {reg_partial_cnt} partial rebate balance"
+        else:
+            w_status = "ACTION NEEDED"
+            parts = []
+            if reg_unpaid_cnt > 0:
+                parts.append(f"{reg_unpaid_cnt} Pay Pending")
+            if reg_gen_pend_cnt > 0:
+                parts.append(f"{reg_gen_pend_cnt} Gen Pending")
+            if reg_partial_cnt > 0:
+                parts.append(f"{reg_partial_cnt} Partial")
+            w_note = " · ".join(parts)
+
+        monthly_whole_status.append({
+            "bill_month": mo,
+            "regular_target": reg_target,
+            "regular_billed": reg_billed_cnt,
+            "regular_paid": reg_paid_cnt,
+            "regular_unpaid": reg_unpaid_cnt,
+            "regular_partial": reg_partial_cnt,
+            "regular_gen_pending": reg_gen_pend_cnt,
+            "regular_billed_amount": round(reg_billed_amt, 2),
+            "regular_paid_amount": round(reg_paid_amt, 2),
+            "regular_outstanding_amount": round(reg_out_amt, 2),
+            "regular_clearance_pct": round((reg_paid_cnt / reg_target * 100.0), 1) if reg_target > 0 else 0.0,
+            "irregular_target": irreg_target,
+            "irregular_billed": irreg_billed_cnt,
+            "irregular_paid": irreg_paid_cnt,
+            "irregular_unpaid": irreg_unpaid_cnt,
+            "irregular_negative_count": irreg_neg_cnt,
+            "irregular_gen_pending": irreg_gen_pend_cnt,
+            "irregular_billed_amount": round(irreg_billed_amt, 2),
+            "irregular_paid_amount": round(irreg_paid_amt, 2),
+            "irregular_outstanding_amount": round(irreg_out_amt, 2),
+            "whole_month_status": w_status,
+            "whole_month_note": w_note,
+        })
+
+    # Per-consumer whole-month status grid & irregular/regular rollups
+    consumer_grid: list[dict[str, Any]] = []
+    irregular_consumers_summary: list[dict[str, Any]] = []
+    classification_list: list[dict[str, Any]] = []
+
+    for meta in target_consumers:
+        ac = str(meta.get("consumer_account_no") or "").strip()
+        reg_type = str(meta.get("billing_regularity") or "REGULAR")
+        m_statuses: dict[str, dict[str, Any]] = {}
+        b_mo = 0
+        p_mo = 0
+        u_mo = 0
+        pt_mo = 0
+        neg_mo = 0
+        gp_mo = 0
+        tot_b = 0.0
+        tot_p = 0.0
+        tot_o = 0.0
+        last_mo = ""
+
+        for mo in active_months:
+            rows_list = month_consumer_rows.get(mo, {}).get(ac)
+            if not rows_list:
+                gp_mo += 1
+                m_statuses[mo] = {
+                    "status": "GEN_PENDING",
+                    "bill_number": "",
+                    "billed": 0.0,
+                    "paid": 0.0,
+                    "pending": 0.0,
+                }
+                continue
+            b_mo += 1
+            if not last_mo:
+                last_mo = mo
+            mb, mp, mout, mstat, mneg = _classify_rows(rows_list)
+            tot_b += mb
+            tot_p += mp
+            tot_o += mout
+            if mstat == "PAID":
+                p_mo += 1
+            elif mstat == "PARTIAL":
+                pt_mo += 1
+            elif mstat == "NEGATIVE":
+                neg_mo += 1
+            else:
+                u_mo += 1
+            m_statuses[mo] = {
+                "status": mstat,
+                "bill_number": str(rows_list[0].get("bill_number") or ""),
+                "billed": mb,
+                "paid": mp,
+                "pending": mout,
+            }
+
+        row_summary = {
+            "consumer_account_no": ac,
+            "toll_plaza_id": str(meta.get("toll_plaza_id") or "TP01"),
+            "bill_type": str(meta.get("bill_type") or "LT"),
+            "consumer_scope": str(meta.get("consumer_scope") or "HIGHWAY"),
+            "asset_code": str(meta.get("asset_code") or "—"),
+            "location": str(meta.get("location") or "—"),
+            "division_name": str(meta.get("division_name") or "SED"),
+            "sanctioned_load_kw": float(_clean_kpi_num(meta.get("sanctioned_load_kw"), 10.0)),
+            "billing_regularity": reg_type,
+            "regularity_reason": str(meta.get("regularity_reason") or ""),
+            "months_billed": b_mo,
+            "months_paid": p_mo,
+            "months_unpaid": u_mo,
+            "months_partial": pt_mo,
+            "months_negative": neg_mo,
+            "months_gen_pending": gp_mo,
+            "total_active_months": len(active_months),
+            "last_billed_month": last_mo or "NEVER",
+            "total_billed_amount": round(tot_b, 2),
+            "total_paid_amount": round(tot_p, 2),
+            "total_outstanding_amount": round(tot_o, 2),
+            "month_statuses": m_statuses,
+        }
+        consumer_grid.append(row_summary)
+
+        flat_summary = {k: v for k, v in row_summary.items() if k != "month_statuses"}
+        if reg_type == "IRREGULAR":
+            if b_mo == 0:
+                diag = "NOT IN USE (0 BILLS)"
+            elif neg_mo > 0 and u_mo > 0:
+                diag = f"LATE + {neg_mo} NEGATIVE + {u_mo} UNPAID"
+            elif neg_mo > 0:
+                diag = f"{neg_mo} NEGATIVE CREDIT BILL(S)"
+            elif u_mo > 0:
+                diag = f"LATE / {u_mo} UNPAID BILL(S)"
+            else:
+                diag = "LOW FREQUENCY / SPORADIC"
+            flat_summary["irregular_diagnosis"] = diag
+            irregular_consumers_summary.append(flat_summary)
+        classification_list.append(flat_summary)
+
+    def _matches_q(row: dict[str, Any]) -> bool:
+        if not search_q:
+            return True
+        fields = (
+            row.get("consumer_account_no"),
+            row.get("bill_number"),
+            row.get("receipt_no"),
+            row.get("bill_month"),
+            row.get("toll_plaza_id"),
+            row.get("bill_type"),
+            row.get("location"),
+            row.get("asset_code"),
+            row.get("billing_regularity"),
+            row.get("payment_status"),
+            row.get("pending_type"),
+            row.get("irregular_diagnosis"),
+        )
+        return any(search_q in str(f).lower() for f in fields if f)
+
+    if search_q:
+        regular_pay_pending = [r for r in regular_pay_pending if _matches_q(r)]
+        regular_gen_pending = [r for r in regular_gen_pending if _matches_q(r)]
+        regular_paid = [r for r in regular_paid if _matches_q(r)]
+        irregular_bill_records = [r for r in irregular_bill_records if _matches_q(r)]
+        irregular_consumers_summary = [r for r in irregular_consumers_summary if _matches_q(r)]
+        consumer_grid = [r for r in consumer_grid if _matches_q(r)]
+        classification_list = [r for r in classification_list if _matches_q(r)]
+
+    cleared_months = sum(
+        1 for m in monthly_whole_status if m["whole_month_status"] == "100% REGULAR CLEARED"
+    )
+    return {
+        "status": "SUCCESS",
+        "selected_month": m_filter,
+        "latest_month": latest_month,
+        "regularity_filter": reg_filter,
+        "available_months": sorted_months,
+        "active_months": active_months,
+        "monthly_whole_status": monthly_whole_status,
+        "regular_pay_pending": regular_pay_pending,
+        "regular_gen_pending": regular_gen_pending,
+        "regular_paid": regular_paid,
+        "irregular_consumers_summary": irregular_consumers_summary,
+        "irregular_bill_records": irregular_bill_records,
+        "consumer_grid": consumer_grid,
+        "classification_list": classification_list,
+        "kpis": {
+            "total_master": len(scoped_all),
+            "regular_count": reg_target,
+            "irregular_count": irreg_target,
+            "active_months_count": len(active_months),
+            "cleared_regular_months_count": cleared_months,
+            "regular_paid_count": len(regular_paid),
+            "regular_pay_pending_count": len(regular_pay_pending),
+            "regular_gen_pending_count": len(regular_gen_pending),
+            "regular_pending_amount": round(
+                sum(float(x.get("outstanding_balance") or 0.0) for x in regular_pay_pending), 2
+            ),
+            "regular_billed_amount": round(
+                sum(float(x.get("regular_billed_amount") or 0.0) for x in monthly_whole_status), 2
+            ),
+            "regular_paid_amount": round(
+                sum(float(x.get("regular_paid_amount") or 0.0) for x in monthly_whole_status), 2
+            ),
+            "irregular_billed_rows_count": len(irregular_bill_records),
+            "irregular_negative_bills_count": sum(
+                1 for r in irregular_bill_records if r.get("payment_status") == "NEGATIVE"
+            ),
+            "irregular_unpaid_count": sum(
+                1 for r in irregular_bill_records if r.get("payment_status") == "UNPAID"
+            ),
+            "irregular_dormant_consumers_count": sum(
+                1 for r in irregular_consumers_summary if int(r.get("months_billed") or 0) == 0
+            ),
+            "irregular_billed_amount": round(
+                sum(float(x.get("irregular_billed_amount") or 0.0) for x in monthly_whole_status), 2
+            ),
         },
     }

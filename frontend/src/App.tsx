@@ -15,6 +15,11 @@ const Consumer60AuditView = lazy(() =>
 const ManualEntryView = lazy(() =>
   import('./pages/ManualEntryView').then((m) => ({ default: m.ManualEntryView }))
 );
+const RegularIrregularAuditView = lazy(() =>
+  import('./pages/RegularIrregularAuditView').then((m) => ({
+    default: m.RegularIrregularAuditView,
+  }))
+);
 
 // Preserved & Protected Modules (Untouched files, lazy-loaded for fast startup)
 const DashboardView = lazy(() =>
@@ -35,6 +40,7 @@ import {
   ClipboardPlus,
   Edit3,
   FileCheck2,
+  Layers,
   LayoutDashboard,
   Menu,
   ShieldCheck,
@@ -91,6 +97,7 @@ export function App() {
             {activeModule === 'manual-entry' && (
               <ManualEntryView onNavigateToCrud={navigateToCrud} />
             )}
+            {activeModule === 'regular-irregular-audit' && <RegularIrregularAuditView />}
 
             {/* Protected Modules (Preserved & Accessible) */}
             {activeModule === 'bills' && <BillReconciliationView />}
@@ -176,6 +183,24 @@ export function App() {
             <ClipboardPlus className="w-4 h-4" />
           </div>
           <span>Entry</span>
+        </button>
+
+        <button
+          onClick={() => setActiveModule('regular-irregular-audit')}
+          className={`flex flex-col items-center gap-1 py-1 px-2 rounded-xl text-[10px] font-semibold transition ${
+            activeModule === 'regular-irregular-audit'
+              ? 'text-emerald-400 font-bold'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <div
+            className={`p-1 rounded-lg ${
+              activeModule === 'regular-irregular-audit' ? 'bg-emerald-500/20 text-emerald-400' : ''
+            }`}
+          >
+            <Layers className="w-4 h-4" />
+          </div>
+          <span>Reg/Irreg</span>
         </button>
 
         <button

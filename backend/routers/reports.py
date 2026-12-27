@@ -29,6 +29,8 @@ from core.db_sync import (
     get_unbilled_consumers_for_month,
     get_billed_unpaid_consumers,
     compute_consumer_60_audit_report,
+    compute_regular_irregular_audit_report,
+    update_consumer_billing_regularity,
     delete_non_master_consumer_record,
     invalidate_db_caches,
 )
@@ -948,4 +950,319 @@ def download_consumer_60_audit_excel(
         content=out.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers=headers,
+    )
+
+
+# ---------------------------------------------------------------------------
+# REGULAR (52) VS IRREGULAR / LESS-IMPORTANT (8) WHOLE-MONTH AUDIT & EXCEL
+# ---------------------------------------------------------------------------
+
+class RegularityClassifyPayload(BaseModel):
+    consumer_account_no: str
+    billing_regularity: str  # REGULAR | IRREGULAR
+    regularity_reason: str = ""
+    actor: str = "Admin"
+
+
+@router.get("/regular-irregular-audit")
+def get_regular_irregular_audit(
+    bill_month: str | None = "ALL",
+    toll_plaza: str | None = "ALL",
+    bill_type: str | None = "ALL",
+    regularity: str | None = "ALL",
+    include_partial: str | bool | None = False,
+    search: str | None = "",
+):
+    """Return whole-month payment & generation status split by Regular vs Irregular consumers."""
+    mo, pl, bt, inc = _normalize_audit_query(bill_month, toll_plaza, bill_type, include_partial)
+    reg = (regularity or "").strip().upper() or "ALL"
+    q = (search or "").strip()
+    report = compute_regular_irregular_audit_report(
+        bill_month=mo,
+        toll_plaza=pl,
+        bill_type=bt,
+        regularity=reg,
+        include_partial=inc,
+        search=q,
+    )
+    for key in (
+        "monthly_whole_status",
+        "regular_pay_pending",
+        "regular_gen_pending",
+        "regular_paid",
+        "irregular_consumers_summary",
+        "irregular_bill_records",
+        "consumer_grid",
+        "classification_list",
+    ):
+        report[key] = _clean_records(report.get(key) or [])
+    return report
+
+
+@router.post("/regular-irregular-audit/classify")
+def classify_consumer_regularity(payload: RegularityClassifyPayload):
+    """Allow Admin to mark any of the 60 consumers as REGULAR or IRREGULAR in Supabase."""
+    res = update_consumer_billing_regularity(
+        consumer_account_no=payload.consumer_account_no,
+        billing_regularity=payload.billing_regularity,
+        regularity_reason=payload.regularity_reason,
+        actor=payload.actor,
+    )
+    if res.get("status") != "SUCCESS":
+        raise HTTPException(status_code=400, detail=res.get("message") or "Classification update failed.")
+    return res
+
+
+@router.get("/regular-irregular-audit-excel")
+def download_regular_irregular_audit_excel(
+    bill_month: str | None = "ALL",
+    toll_plaza: str | None = "ALL",
+    bill_type: str | None = "ALL",
+    regularity: str | None = "ALL",
+    include_partial: str | bool | None = False,
+    search: str | None = "",
+    section: str | None = "all",
+):
+    """Download styled multi-sheet Whole-Month Regular vs Irregular Audit Excel (.xlsx)."""
+    mo, pl, bt, inc = _normalize_audit_query(bill_month, toll_plaza, bill_type, include_partial)
+    reg = (regularity or "").strip().upper() or "ALL"
+    q = (search or "").strip()
+    sec = (section or "all").strip().lower()
+
+    audit = compute_regular_irregular_audit_report(
+        bill_month=mo,
+        toll_plaza=pl,
+        bill_type=bt,
+        regularity=reg,
+        include_partial=inc,
+        search=q,
+    )
+
+    wb = openpyxl.Workbook()
+    default_ws = wb.active
+
+    active_months = audit.get("active_months") or []
+    month_label = f"ALL ({len(active_months)} mo)" if mo == "ALL" else mo
+    search_tag = f" | Search: '{q}'" if q else ""
+    scope_note = (
+        f"Regular: {audit['kpis']['regular_count']} | Irregular: {audit['kpis']['irregular_count']} "
+        f"| Filter: {reg} | Month: {month_label}{search_tag}"
+    )
+    include_all = sec in ("", "all")
+
+    if include_all or sec in ("month-status", "whole-month", "summary"):
+        _write_audit_sheet(
+            wb,
+            "1_Whole_Month_Status",
+            "Whole-Month Regular vs Irregular Audit Scorecard",
+            [
+                ("bill_month", "Bill Month"),
+                ("regular_target", "Regular Scope"),
+                ("regular_billed", "Reg Billed"),
+                ("regular_paid", "Reg Paid"),
+                ("regular_unpaid", "Reg Pay Pending"),
+                ("regular_partial", "Reg Partial"),
+                ("regular_gen_pending", "Reg Gen Pending"),
+                ("regular_billed_amount", "Reg Billed (₹)"),
+                ("regular_paid_amount", "Reg Paid (₹)"),
+                ("regular_outstanding_amount", "Reg Outstanding (₹)"),
+                ("regular_clearance_pct", "Reg Clear %"),
+                ("irregular_target", "Irregular Scope"),
+                ("irregular_billed", "Irreg Billed"),
+                ("irregular_unpaid", "Irreg Unpaid"),
+                ("irregular_negative_count", "Irreg Negative"),
+                ("irregular_billed_amount", "Irreg Billed (₹)"),
+                ("whole_month_status", "Whole Month Status"),
+                ("whole_month_note", "Audit Remarks"),
+            ],
+            audit.get("monthly_whole_status") or [],
+            money_keys={"regular_billed_amount", "regular_paid_amount", "regular_outstanding_amount", "irregular_billed_amount"},
+            count_keys={"regular_billed", "regular_paid", "regular_unpaid", "regular_partial", "regular_gen_pending", "irregular_billed", "irregular_unpaid", "irregular_negative_count"},
+            banner_note=scope_note,
+        )
+
+    if include_all or sec in ("regular-pay-pending", "regular-pending"):
+        _write_audit_sheet(
+            wb,
+            "2_Regular_Pay_Pending",
+            "Regular Consumers · Billed Done, Payment Pending",
+            [
+                ("bill_month", "Bill Month"),
+                ("consumer_account_no", "Consumer A/C No."),
+                ("toll_plaza_id", "Toll Plaza"),
+                ("bill_type", "Type"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("bill_number", "Bill Number"),
+                ("bill_issue_date", "Issue Date"),
+                ("due_date", "Due Date"),
+                ("total_amount_payable", "Billed (₹)"),
+                ("amount_paid", "Paid (₹)"),
+                ("outstanding_balance", "Pending Balance (₹)"),
+                ("payment_status", "Payment Status"),
+            ],
+            audit.get("regular_pay_pending") or [],
+            money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
+            banner_note=scope_note,
+        )
+
+    if include_all or sec in ("regular-gen-pending", "regular-pending"):
+        _write_audit_sheet(
+            wb,
+            "3_Regular_Gen_Pending",
+            "Regular Consumers · Bill Generation Pending",
+            [
+                ("bill_month", "Pending Month"),
+                ("consumer_account_no", "Consumer A/C No."),
+                ("toll_plaza_id", "Toll Plaza"),
+                ("bill_type", "Type"),
+                ("consumer_scope", "Scope"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("division_name", "Division"),
+                ("sanctioned_load_kw", "Sanctioned Load (kW)"),
+                ("pending_type", "Status"),
+            ],
+            audit.get("regular_gen_pending") or [],
+            banner_note=scope_note,
+        )
+
+    if include_all or sec in ("irregular", "irregular-audit"):
+        _write_audit_sheet(
+            wb,
+            "4_Irregular_Meters_8",
+            "Irregular / Less-Important Meters Summary (Late / Negative / Not In Use)",
+            [
+                ("consumer_account_no", "Consumer A/C No."),
+                ("toll_plaza_id", "Toll Plaza"),
+                ("bill_type", "Type"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("months_billed", "Months Billed"),
+                ("months_paid", "Months Paid"),
+                ("months_unpaid", "Months Unpaid"),
+                ("months_negative", "Negative Bills"),
+                ("months_gen_pending", "Months No Bill"),
+                ("last_billed_month", "Last Billed Month"),
+                ("total_billed_amount", "Net Billed (₹)"),
+                ("total_outstanding_amount", "Pending (₹)"),
+                ("irregular_diagnosis", "Audit Diagnosis"),
+                ("regularity_reason", "Category Reason"),
+            ],
+            audit.get("irregular_consumers_summary") or [],
+            money_keys={"total_billed_amount", "total_outstanding_amount"},
+            count_keys={"months_billed", "months_paid", "months_unpaid", "months_negative", "months_gen_pending"},
+            banner_note=scope_note,
+        )
+
+        _write_audit_sheet(
+            wb,
+            "5_Irregular_Bill_History",
+            "Irregular / Less-Important Individual Bill Records",
+            [
+                ("bill_month", "Bill Month"),
+                ("consumer_account_no", "Consumer A/C No."),
+                ("toll_plaza_id", "Toll Plaza"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("bill_number", "Bill Number"),
+                ("total_amount_payable", "Billed Amount (₹)"),
+                ("amount_paid", "Paid Amount (₹)"),
+                ("outstanding_balance", "Outstanding (₹)"),
+                ("payment_status", "Status / Flag"),
+                ("regularity_reason", "Audit Note"),
+            ],
+            audit.get("irregular_bill_records") or [],
+            money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
+            banner_note=scope_note,
+        )
+
+    if include_all or sec in ("month-grid", "grid"):
+        grid_cols: list[tuple[str, str]] = [
+            ("consumer_account_no", "Consumer A/C No."),
+            ("billing_regularity", "Class (Reg/Irreg)"),
+            ("toll_plaza_id", "Plaza"),
+            ("bill_type", "Type"),
+            ("location", "Location"),
+            ("months_billed", "Billed Mo"),
+            ("months_paid", "Paid Mo"),
+            ("months_unpaid", "Unpaid Mo"),
+            ("months_negative", "Neg Mo"),
+            ("months_gen_pending", "Gen Pend Mo"),
+            ("total_billed_amount", "Total Billed (₹)"),
+            ("total_outstanding_amount", "Pending (₹)"),
+        ] + [(f"mo_{m}", m) for m in active_months]
+
+        flat_grid_rows: list[dict[str, Any]] = []
+        for g in audit.get("consumer_grid") or []:
+            row_dict = {k: v for k, v in g.items() if k != "month_statuses"}
+            m_map = g.get("month_statuses") or {}
+            for m in active_months:
+                cell_info = m_map.get(m) or {}
+                st_code = cell_info.get("status") or "GEN_PENDING"
+                if st_code == "GEN_PENDING":
+                    row_dict[f"mo_{m}"] = "NO BILL"
+                elif st_code == "NEGATIVE":
+                    row_dict[f"mo_{m}"] = f"NEG ({cell_info.get('billed', 0):,.0f})"
+                elif st_code == "UNPAID":
+                    row_dict[f"mo_{m}"] = f"UNPAID ({cell_info.get('pending', 0):,.0f})"
+                elif st_code == "PARTIAL":
+                    row_dict[f"mo_{m}"] = f"PARTIAL ({cell_info.get('pending', 0):,.0f})"
+                else:
+                    row_dict[f"mo_{m}"] = "PAID"
+            flat_grid_rows.append(row_dict)
+
+        _write_audit_sheet(
+            wb,
+            "6_Whole_Month_Grid",
+            "Consumer × Month Whole-Month Billing & Payment Status Matrix",
+            grid_cols,
+            flat_grid_rows,
+            money_keys={"total_billed_amount", "total_outstanding_amount"},
+            count_keys={"months_billed", "months_paid", "months_unpaid", "months_negative", "months_gen_pending"},
+            banner_note=scope_note,
+        )
+
+    if include_all or sec in ("classification", "roster"):
+        _write_audit_sheet(
+            wb,
+            "7_Classification_60",
+            "Consumer Regular vs Irregular Master Classification (60 Accounts)",
+            [
+                ("consumer_account_no", "Consumer A/C No."),
+                ("billing_regularity", "Classification"),
+                ("toll_plaza_id", "Plaza"),
+                ("bill_type", "Type"),
+                ("consumer_scope", "Scope"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("months_billed", "Months Billed"),
+                ("months_paid", "Paid Mo"),
+                ("months_unpaid", "Unpaid Mo"),
+                ("months_negative", "Neg Bills"),
+                ("last_billed_month", "Last Billed"),
+                ("regularity_reason", "Audit Reason"),
+            ],
+            audit.get("classification_list") or [],
+            count_keys={"months_billed", "months_paid", "months_unpaid", "months_negative"},
+            banner_note=scope_note,
+        )
+
+    if default_ws is not None and len(wb.sheetnames) > 1:
+        wb.remove(default_ws)
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    safe_mo = _safe_filename(mo, "ALL")
+    safe_sec = _safe_filename(sec, "ALL")
+    xl_name = (
+        f"SRTPL_Regular_Irregular_Audit_{safe_mo}.xlsx"
+        if include_all
+        else f"SRTPL_RegIrreg_{safe_sec}_{safe_mo}.xlsx"
+    )
+    return Response(
+        content=out.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{xl_name}"'},
     )

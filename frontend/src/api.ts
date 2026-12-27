@@ -2,6 +2,7 @@ import type {
   Consumer60AuditResponse,
   ManualEntryLookupsResponse,
   NonMasterDeleteItem,
+  RegularIrregularAuditResponse,
 } from './types';
 
 const isValidHttpUrl = (raw: string): boolean => {
@@ -631,6 +632,67 @@ export const api = {
     actor?: string;
   }) =>
     mutateJson(buildUrl('/reports/non-master-records/bulk-delete'), {
+      method: 'POST',
+      ...jsonBody(payload),
+    }),
+
+  // --- Regular (52) vs Irregular / Less-Important (8) Whole-Month Audit ---
+  getRegularIrregularAudit: async (
+    filters?: {
+      bill_month?: string;
+      toll_plaza?: string;
+      bill_type?: string;
+      regularity?: string;
+      include_partial?: boolean;
+      search?: string;
+    },
+    forceRefresh = false
+  ): Promise<RegularIrregularAuditResponse> => {
+    const url = buildUrl('/reports/regular-irregular-audit', {
+      bill_month: filters?.bill_month || 'ALL',
+      toll_plaza: filters?.toll_plaza || 'ALL',
+      bill_type: filters?.bill_type || 'ALL',
+      regularity: filters?.regularity || 'ALL',
+      include_partial: Boolean(filters?.include_partial),
+      search: filters?.search?.trim() || undefined,
+    });
+    return fetchGetJson(url, {
+      bypassCache: forceRefresh,
+      ttlMs: forceRefresh ? 0 : GET_CACHE_TTL_MS,
+    });
+  },
+  downloadRegularIrregularAuditExcelUrl: (
+    billMonth = 'ALL',
+    tollPlaza = 'ALL',
+    billType = 'ALL',
+    regularity = 'ALL',
+    includePartial = false,
+    search = '',
+    section:
+      | 'all'
+      | 'month-status'
+      | 'regular-pay-pending'
+      | 'regular-gen-pending'
+      | 'irregular'
+      | 'month-grid'
+      | 'classification' = 'all'
+  ) =>
+    buildUrl('/reports/regular-irregular-audit-excel', {
+      bill_month: billMonth || 'ALL',
+      toll_plaza: tollPlaza || 'ALL',
+      bill_type: billType || 'ALL',
+      regularity: regularity || 'ALL',
+      include_partial: Boolean(includePartial),
+      search: search.trim() || undefined,
+      section,
+    }),
+  classifyConsumerRegularity: async (payload: {
+    consumer_account_no: string;
+    billing_regularity: 'REGULAR' | 'IRREGULAR';
+    regularity_reason?: string;
+    actor?: string;
+  }) =>
+    mutateJson(buildUrl('/reports/regular-irregular-audit/classify'), {
       method: 'POST',
       ...jsonBody(payload),
     }),
