@@ -1172,3 +1172,93 @@ def test_regular_vs_irregular_whole_month_audit_and_excel_mocked():
         assert r_ok.status_code == 200
         assert r_ok.json()["billing_regularity"] == "REGULAR"
 
+
+def test_manual_entry_edit_lookup_and_rename_mocked():
+    """Verify Manual Entry Studio lookup indexes, single receipt GET, and bill/receipt edit + rename."""
+    import pandas as pd
+    from core.db_sync import get_authorized_60_consumer_accounts
+
+    valid_ac = get_authorized_60_consumer_accounts()[0][0]["consumer_account_no"]
+
+    fake_bills_df = pd.DataFrame([
+        {
+            "bill_number": "MAN-TYPO-1",
+            "consumer_account_no": valid_ac,
+            "bill_month": "12/2026",
+            "total_amount_payable": 1000.0,
+            "source_filename": "Manual_Entry_UI",
+            "verification_status": "MANUALLY_VERIFIED",
+        },
+        {
+            "bill_number": "PDF-BILL-1",
+            "consumer_account_no": valid_ac,
+            "bill_month": "11/2026",
+            "total_amount_payable": 2000.0,
+            "source_filename": "sample.pdf",
+            "verification_status": "VERIFIED_MATCH",
+        },
+    ])
+    fake_rcps_df = pd.DataFrame([
+        {
+            "receipt_no": "RCP-TYPO-1",
+            "consumer_no": valid_ac,
+            "bill_month": "12/2026",
+            "amount_paid": 1000.0,
+            "payment_type": "NEFT",
+            "source_pdf": "Manual_Entry_UI",
+        }
+    ])
+    fake_held_df = pd.DataFrame([{"candidate_id": "held-1", "item_kind": "BILL", "bill_number": "DRAFT-1"}])
+
+    with patch("backend.routers.bills.get_all_energy_bills", return_value=fake_bills_df), \
+         patch("backend.routers.bills.get_all_payment_receipts", return_value=fake_rcps_df), \
+         patch("backend.routers.bills.compute_consumer_60_audit_report", return_value={"billed_payment_not_done": []}), \
+         patch("backend.routers.bills.get_bill_review_queue", return_value=fake_held_df):
+        client = TestClient(app)
+        r_lk = client.get("/api/bills/manual-entry/lookups")
+        assert r_lk.status_code == 200
+        body = r_lk.json()
+        assert body["existing_bills_index"][0]["bill_number"] == "MAN-TYPO-1"
+        assert body["existing_receipts_index"][0]["receipt_no"] == "RCP-TYPO-1"
+        assert body["held_drafts_index"][0]["candidate_id"] == "held-1"
+
+        r_get_rcp = client.get("/api/bills/receipts/RCP-TYPO-1")
+        assert r_get_rcp.status_code == 200
+        assert r_get_rcp.json()["receipt"]["amount_paid"] == 1000.0
+
+        assert client.get("/api/bills/receipts/DOES-NOT-EXIST").status_code == 404
+
+    # Rename/Edit Bill and Receipt via mocked Supabase client
+    sb_edit = MagicMock()
+    sb_edit.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[{"bill_number": "MAN-TYPO-1", "consumer_account_no": valid_ac, "bill_month": "12/2026"}]
+    )
+    sb_edit.table.return_value.update.return_value.eq.return_value.execute.return_value = MagicMock(
+        data=[{"bill_number": "MAN-FIXED-1", "receipt_no": "RCP-FIXED-1", "total_amount_payable": 176405.0, "amount_paid": 176405.0}]
+    )
+    with patch("backend.routers.bills.get_supabase_client", return_value=sb_edit), \
+         patch("backend.routers.bills.get_existing_bill_numbers", return_value={"MAN-TYPO-1"}), \
+         patch("backend.routers.bills.get_existing_receipt_numbers", return_value={"RCP-TYPO-1"}), \
+         patch("backend.routers.bills.get_consumer_mapping_dict", return_value={valid_ac: {"toll_plaza_id": "TP01", "bill_type": "HT", "consumer_scope": "PLAZA"}}), \
+         patch("backend.routers.bills.invalidate_db_caches"), \
+         patch("backend.routers.bills.log_audit_event"):
+        r_upd_b = client.put(
+            "/api/bills/register/MAN-TYPO-1",
+            json={"bill_number": "MAN-FIXED-1", "consumer_account_no": valid_ac, "total_amount_payable": 176405.0},
+        )
+        assert r_upd_b.status_code == 200
+        assert r_upd_b.json()["bill_number"] == "MAN-FIXED-1"
+
+        r_upd_r = client.put(
+            "/api/bills/receipts/RCP-TYPO-1",
+            json={"receipt_no": "RCP-FIXED-1", "consumer_no": valid_ac, "amount_paid": 176405.0},
+        )
+        assert r_upd_r.status_code == 200
+        assert r_upd_r.json()["receipt_no"] == "RCP-FIXED-1"
+
+    # Duplicate rename guard returns 409
+    with patch("backend.routers.bills.get_supabase_client", return_value=sb_edit), \
+         patch("backend.routers.bills.get_existing_bill_numbers", return_value={"MAN-TYPO-1", "EXISTING-2"}):
+        r_dup = client.put("/api/bills/register/MAN-TYPO-1", json={"bill_number": "EXISTING-2"})
+        assert r_dup.status_code == 409
+

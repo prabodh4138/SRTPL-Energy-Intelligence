@@ -1350,7 +1350,14 @@ def update_bill_record(bill_number: str, payload: BillCrudPayload):
     patch.pop("edited_by", None)
     patch.pop("edit_notes", None)
 
-    merged = {**existing_row, **patch, "bill_number": bill_number}
+    new_bill_no = str(patch.pop("bill_number", "") or "").strip()
+    target_bill_no = bill_number
+    if new_bill_no and new_bill_no != bill_number:
+        if new_bill_no in get_existing_bill_numbers():
+            raise HTTPException(status_code=409, detail=f"Bill #{new_bill_no} already exists in the register.")
+        target_bill_no = new_bill_no
+
+    merged = {**existing_row, **patch, "bill_number": target_bill_no}
     ac_no = str(merged.get("consumer_account_no") or "").strip()
     if not is_authorized_60_consumer(ac_no):
         raise HTTPException(
@@ -1359,7 +1366,7 @@ def update_bill_record(bill_number: str, payload: BillCrudPayload):
         )
     consumer_map = get_consumer_mapping_dict()
     record = _build_bill_db_record(merged, consumer_map)
-    record["bill_number"] = bill_number
+    record["bill_number"] = target_bill_no
     record["is_edited"] = True
     record["edited_by"] = payload.edited_by or "admin@srtpl.com"
     record["edited_at"] = datetime.now(timezone.utc).isoformat()
@@ -1370,10 +1377,16 @@ def update_bill_record(bill_number: str, payload: BillCrudPayload):
         try:
             upd = client.table("energy_bills").update(record).eq("bill_number", bill_number).execute()
             saved = upd.data[0] if upd.data else record
-            _IN_MEMORY_UPLOADED_BILLS[bill_number] = saved
+            if target_bill_no != bill_number:
+                _IN_MEMORY_UPLOADED_BILLS.pop(bill_number, None)
+                try:
+                    client.table("receipt_allocations").update({"bill_number": target_bill_no}).eq("bill_number", bill_number).execute()
+                except Exception:
+                    pass
+            _IN_MEMORY_UPLOADED_BILLS[target_bill_no] = saved
             invalidate_db_caches("bills")
-            log_audit_event("BILL_UPDATED", f"Modified Bill #{bill_number} ({payload.edit_notes or 'CRUD edit'})", "BILL", bill_number, "UPDATED")
-            return {"status": "UPDATED", "bill_number": bill_number, "cloud_synced": True, "bill": saved}
+            log_audit_event("BILL_UPDATED", f"Modified Bill #{bill_number} -> #{target_bill_no} ({payload.edit_notes or 'CRUD edit'})", "BILL", target_bill_no, "UPDATED")
+            return {"status": "UPDATED", "bill_number": target_bill_no, "cloud_synced": True, "bill": saved}
         except Exception as exc:
             logger.exception("Failed to update bill %s", bill_number)
             raise HTTPException(status_code=500, detail="Failed to update bill in Supabase.") from exc
@@ -1458,12 +1471,34 @@ def create_receipt_record(payload: ReceiptCrudPayload):
     return {"status": "CREATED", "receipt_no": r_no, "cloud_synced": False, "receipt": record}
 
 
+@router.get("/receipts/{receipt_no}")
+def get_single_receipt(receipt_no: str):
+    """Fetch a single Payment Receipt record from Supabase."""
+    target = receipt_no.strip()
+    df = get_all_payment_receipts()
+    if df is not None and not df.empty and "receipt_no" in df.columns:
+        match = df[df["receipt_no"].astype(str).str.strip() == target]
+        if not match.empty:
+            row = match.iloc[0].to_dict()
+            clean_row = {k: (None if pd.isna(v) else v) for k, v in row.items()}
+            return {"status": "SUCCESS", "receipt": clean_row}
+    if target in _IN_MEMORY_PAYMENT_RECEIPTS:
+        return {"status": "SUCCESS", "receipt": _IN_MEMORY_PAYMENT_RECEIPTS[target]}
+    raise HTTPException(status_code=404, detail=f"Receipt #{receipt_no} not found.")
+
+
 @router.put("/receipts/{receipt_no}")
 def update_receipt_record(receipt_no: str, payload: ReceiptCrudPayload):
     """Modify an existing Payment Receipt in Supabase `public.payment_receipts`."""
     client = get_supabase_client()
     patch = {k: v for k, v in payload.model_dump(exclude_none=True).items() if k in EXACT_RECEIPT_COLUMNS}
-    patch.pop("receipt_no", None)
+    new_rcp_no = str(patch.pop("receipt_no", "") or "").strip()
+    target_rcp_no = receipt_no
+    if new_rcp_no and new_rcp_no != receipt_no:
+        if new_rcp_no in get_existing_receipt_numbers():
+            raise HTTPException(status_code=409, detail=f"Receipt #{new_rcp_no} already exists.")
+        patch["receipt_no"] = new_rcp_no
+        target_rcp_no = new_rcp_no
 
     if "bill_month" in patch and patch["bill_month"]:
         patch["bill_month"] = normalize_bill_month(str(patch["bill_month"]).strip()) or str(patch["bill_month"]).strip()
@@ -1488,10 +1523,16 @@ def update_receipt_record(receipt_no: str, payload: ReceiptCrudPayload):
             if not upd.data:
                 raise HTTPException(status_code=404, detail=f"Receipt #{receipt_no} not found.")
             saved = upd.data[0]
-            _IN_MEMORY_PAYMENT_RECEIPTS[receipt_no] = saved
+            if target_rcp_no != receipt_no:
+                _IN_MEMORY_PAYMENT_RECEIPTS.pop(receipt_no, None)
+                try:
+                    client.table("receipt_allocations").update({"receipt_no": target_rcp_no}).eq("receipt_no", receipt_no).execute()
+                except Exception:
+                    pass
+            _IN_MEMORY_PAYMENT_RECEIPTS[target_rcp_no] = saved
             invalidate_db_caches("receipts", "bills")
-            log_audit_event("RECEIPT_UPDATED", f"Updated Receipt #{receipt_no}", "RECEIPT", receipt_no, "UPDATED")
-            return {"status": "UPDATED", "receipt_no": receipt_no, "cloud_synced": True, "receipt": saved}
+            log_audit_event("RECEIPT_UPDATED", f"Updated Receipt #{receipt_no} -> #{target_rcp_no}", "RECEIPT", target_rcp_no, "UPDATED")
+            return {"status": "UPDATED", "receipt_no": target_rcp_no, "cloud_synced": True, "receipt": saved}
         except HTTPException:
             raise
         except Exception as exc:
@@ -1581,15 +1622,17 @@ def _month_sort_desc_key(m: str) -> tuple[int, int, str]:
 @router.get("/manual-entry/lookups")
 def get_manual_entry_lookups():
     """Return 60-consumer roster, distinct historical dropdown options, consumer auto-fill profiles, and unpaid bills."""
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=5) as executor:
         f_cons = executor.submit(get_authorized_60_consumer_accounts)
         f_bills = executor.submit(get_all_energy_bills)
         f_rcps = executor.submit(get_all_payment_receipts)
         f_audit = executor.submit(compute_consumer_60_audit_report, "ALL", "ALL", "ALL", True)
+        f_held = executor.submit(get_bill_review_queue)
         master_list, _ = f_cons.result()
         bills_df = f_bills.result()
         rcps_df = f_rcps.result()
         audit_rep = f_audit.result()
+        held_df = f_held.result()
 
     def _uniq_col(df: pd.DataFrame | None, col: str, defaults: list[str] | None = None) -> list[str]:
         vals: set[str] = set(defaults or [])
@@ -1675,10 +1718,56 @@ def get_manual_entry_lookups():
 
     unpaid_bills = _clean_records(pd.DataFrame(audit_rep.get("billed_payment_not_done") or []))
 
+    # Build lightweight searchable recent/editable indexes (Manual Entries first, then newest month)
+    existing_bills_index: list[dict[str, Any]] = []
+    if bills_df is not None and not bills_df.empty and "bill_number" in bills_df.columns:
+        b_work = bills_df.copy()
+        b_work["_is_manual"] = b_work.get("source_filename", pd.Series("", index=b_work.index)).astype(str).str.contains("Manual", case=False, na=False)
+        b_work["_mo_key"] = b_work["bill_month"].map(_month_sort_desc_key) if "bill_month" in b_work.columns else ""
+        b_work["_created_sort"] = b_work["created_at"].astype(str) if "created_at" in b_work.columns else ""
+        b_work = b_work.sort_values(["_is_manual", "_created_sort", "_mo_key"], ascending=[False, False, False])
+        for row in b_work.to_dict(orient="records"):
+            bno = str(row.get("bill_number") or "").strip()
+            if not bno:
+                continue
+            existing_bills_index.append({
+                "bill_number": bno,
+                "consumer_account_no": str(row.get("consumer_account_no") or "").strip(),
+                "bill_month": _safe_norm_month(row.get("bill_month") or ""),
+                "total_amount_payable": round(_clean_kpi_num(row.get("total_amount_payable"), 0.0), 2),
+                "verification_status": str(row.get("verification_status") or "").strip(),
+                "source_filename": str(row.get("source_filename") or "").strip(),
+            })
+
+    existing_receipts_index: list[dict[str, Any]] = []
+    if rcps_df is not None and not rcps_df.empty and "receipt_no" in rcps_df.columns:
+        r_work = rcps_df.copy()
+        r_work["_is_manual"] = r_work.get("source_pdf", pd.Series("", index=r_work.index)).astype(str).str.contains("Manual", case=False, na=False)
+        r_work["_mo_key"] = r_work["bill_month"].map(_month_sort_desc_key) if "bill_month" in r_work.columns else ""
+        r_work["_created_sort"] = r_work["created_at"].astype(str) if "created_at" in r_work.columns else ""
+        r_work = r_work.sort_values(["_is_manual", "_created_sort", "_mo_key"], ascending=[False, False, False])
+        for row in r_work.to_dict(orient="records"):
+            rno = str(row.get("receipt_no") or "").strip()
+            if not rno:
+                continue
+            existing_receipts_index.append({
+                "receipt_no": rno,
+                "consumer_no": str(row.get("consumer_no") or row.get("account_no") or "").strip(),
+                "bill_month": _safe_norm_month(row.get("bill_month") or ""),
+                "amount_paid": round(_clean_kpi_num(row.get("amount_paid"), 0.0), 2),
+                "payment_type": str(row.get("payment_type") or "").strip(),
+                "source_pdf": str(row.get("source_pdf") or "").strip(),
+            })
+
+    held_drafts_index = _clean_records(held_df) if held_df is not None and not held_df.empty else []
+
     return {
         "consumers": sorted_consumers,
         "consumer_profiles": consumer_profiles,
         "unpaid_bills": unpaid_bills,
+        "existing_bills_index": existing_bills_index,
+        "existing_receipts_index": existing_receipts_index,
+        "held_drafts_index": held_drafts_index,
         "dropdowns": {
             "bill_months": bill_months,
             "bill_basis": ["ACTUAL", "PROVISIONAL", "AVERAGE"],

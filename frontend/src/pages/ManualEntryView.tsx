@@ -5,22 +5,36 @@ import {
   CheckCircle2,
   ClipboardPlus,
   CreditCard,
+  Edit3,
   FileText,
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Send,
   ShieldCheck,
   Sparkles,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { Consumer60BilledItem, ManualEntryLookupsResponse } from '../types';
+import type {
+  Consumer60BilledItem,
+  ManualEntryLookupsResponse,
+  ReviewQueueItem,
+} from '../types';
 
 interface ManualEntryViewProps {
   onNavigateToCrud?: (tab: 'bills' | 'receipts' | 'consumers' | 'budgets') => void;
 }
 
 type EntryMode = 'BILL' | 'RECEIPT';
+
+interface EditingTarget {
+  kind: EntryMode;
+  status: 'POSTED' | 'HELD';
+  originalKey: string;
+  docLabel: string;
+}
 
 interface SessionSubmission {
   id: string;
@@ -32,7 +46,21 @@ interface SessionSubmission {
   amount: number;
   timestamp: string;
   note: string;
+  payloadSnapshot?: Record<string, any>;
 }
+
+const SESSION_STORAGE_KEY = 'SRTPL_MANUAL_SESSION_ENTRIES';
+
+const loadSavedSessionEntries = (): SessionSubmission[] => {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
 
 const toNum = (v: any): number => {
   if (v === null || v === undefined || v === '') return 0;
@@ -258,6 +286,90 @@ const createInitialReceiptForm = (monthFallback = defaultBillMonth()): Record<st
   edit_notes: '',
 });
 
+const mapRecordToBillForm = (raw: Record<string, any>): Record<string, any> => {
+  const base = createInitialBillForm(String(raw.bill_month || defaultBillMonth()));
+  const sNorm = toNum(raw.slab_normal_kwh);
+  const sPeak = toNum(raw.slab_peak_kwh);
+  const sSol = toNum(raw.slab_solar_kwh);
+  const totUnits = toNum(raw.total_billed_kwh || raw.units) || Number((sNorm + sPeak + sSol).toFixed(2));
+  const payable = toNum(raw.total_amount_payable ?? raw.net_payable_amount_before_rbt_dt_rs ?? raw.amount);
+  const netBefore = toNum(raw.net_payable_amount_before_rbt_dt_rs ?? payable);
+  const netAfter = toNum(raw.net_payable_amount_after_rbt_dt_rs ?? raw.net_after_rebate ?? netBefore);
+  return {
+    ...base,
+    bill_number: String(raw.bill_number || '').trim(),
+    consumer_account_no: String(raw.consumer_account_no || '').trim(),
+    toll_plaza_id: String(raw.toll_plaza_id || 'TP01').toUpperCase(),
+    bill_type: String(raw.bill_type || 'LT').toUpperCase(),
+    consumer_scope: String(raw.consumer_scope || 'HIGHWAY').toUpperCase(),
+    bill_month: String(raw.bill_month || '').trim(),
+    bill_period: String(raw.bill_period || '').trim(),
+    bill_days: String(raw.bill_days || '30/1.0000').trim(),
+    bill_basis: String(raw.bill_basis || 'ACTUAL').toUpperCase(),
+    bill_issue_date: String(raw.bill_issue_date || '').trim(),
+    rebate_date: String(raw.rebate_date || '').trim(),
+    due_date: String(raw.due_date || '').trim(),
+    meter_sl_no: String(raw.meter_sl_no || '').trim(),
+    contract_demand: String(raw.contract_demand || '').trim(),
+    sanctioned_load_kw: toNum(raw.sanctioned_load_kw),
+    security_deposit: toNum(raw.security_deposit),
+    tariff_category: String(raw.tariff_category || '').trim(),
+    tariff_type: String(raw.tariff_type || '').trim(),
+    division: String(raw.division || '').trim(),
+    sub_division: String(raw.sub_division || '').trim(),
+    section: String(raw.section || '').trim(),
+    md: toNum(raw.md),
+    md_kw: toNum(raw.md_kw),
+    md_kva: toNum(raw.md_kva),
+    cuml_md_kw: toNum(raw.cuml_md_kw),
+    cuml_md_kva: toNum(raw.cuml_md_kva),
+    slab_normal_kwh: sNorm,
+    slab_peak_kwh: sPeak,
+    slab_solar_kwh: sSol,
+    total_billed_kwh: totUnits,
+    energy_charges: toNum(raw.energy_charges),
+    demand_charge: toNum(raw.demand_charge),
+    tod_incentive: toNum(raw.tod_incentive),
+    tod_surcharge: toNum(raw.tod_surcharge),
+    electricity_charges: toNum(raw.electricity_charges),
+    electricity_duty: toNum(raw.electricity_duty),
+    meter_rent: toNum(raw.meter_rent),
+    customer_service_charge: toNum(raw.customer_service_charge),
+    ebill_rebate: toNum(raw.ebill_rebate),
+    dps_rs: toNum(raw.dps_rs),
+    current_total: toNum(raw.current_total ?? payable),
+    prompt_rebate: toNum(raw.prompt_rebate),
+    net_payable_amount_before_rbt_dt_rs: netBefore,
+    net_payable_amount_after_rbt_dt_rs: netAfter,
+    total_amount_payable: payable,
+    verification_status: String(raw.verification_status || 'CORRECTED').toUpperCase(),
+    source_filename: String(raw.source_filename || 'Manual_Entry_UI'),
+    edited_by: String(raw.edited_by || 'admin@srtpl.com'),
+    edit_notes: String(raw.edit_notes || ''),
+  };
+};
+
+const mapRecordToReceiptForm = (raw: Record<string, any>): Record<string, any> => {
+  const base = createInitialReceiptForm(String(raw.bill_month || defaultBillMonth()));
+  const cno = String(raw.consumer_no || raw.consumer_account_no || raw.account_no || '').trim();
+  return {
+    ...base,
+    receipt_no: String(raw.receipt_no || '').trim(),
+    consumer_no: cno,
+    account_no: String(raw.account_no || cno).trim() || cno,
+    consumer_name: String(raw.consumer_name || base.consumer_name).trim(),
+    bill_month: String(raw.bill_month || '').trim(),
+    collections_date: String(raw.collections_date || '').trim(),
+    amount_paid: toNum(raw.amount_paid ?? raw.amount),
+    payment_type: String(raw.payment_type || 'NEFT').toUpperCase(),
+    transaction_id: String(raw.transaction_id || '').trim(),
+    category: String(raw.category || 'PUBLIC LIGHT').trim(),
+    source_pdf: String(raw.source_pdf || raw.source_filename || 'Manual_Entry_UI').trim(),
+    edited_by: String(raw.edited_by || 'admin@srtpl.com'),
+    edit_notes: String(raw.edit_notes || ''),
+  };
+};
+
 export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCrud }) => {
   const [mode, setMode] = useState<EntryMode>('BILL');
   const [lookups, setLookups] = useState<ManualEntryLookupsResponse | null>(null);
@@ -265,9 +377,24 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
   const [consumerSearch, setConsumerSearch] = useState<string>('');
   const [billForm, setBillForm] = useState<Record<string, any>>(() => createInitialBillForm());
   const [receiptForm, setReceiptForm] = useState<Record<string, any>>(() => createInitialReceiptForm());
-  const [submitting, setSubmitting] = useState<'post' | 'hold' | null>(null);
+  const [submitting, setSubmitting] = useState<'post' | 'hold' | 'update' | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const [sessionEntries, setSessionEntries] = useState<SessionSubmission[]>([]);
+  const [sessionEntries, setSessionEntries] = useState<SessionSubmission[]>(loadSavedSessionEntries);
+
+  // Edit mode & Existing Record Loader state
+  const [editingTarget, setEditingTarget] = useState<EditingTarget | null>(null);
+  const [loaderSource, setLoaderSource] = useState<'BILLS' | 'RECEIPTS' | 'HELD'>('BILLS');
+  const [loaderSearch, setLoaderSearch] = useState<string>('');
+  const [loaderSelectedKey, setLoaderSelectedKey] = useState<string>('');
+  const [loadingRecord, setLoadingRecord] = useState<boolean>(false);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessionEntries.slice(0, 50)));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [sessionEntries]);
 
   const loadLookups = useCallback(async (force = false) => {
     setLoadingLookups(true);
@@ -309,6 +436,43 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
     return groups;
   }, [filteredConsumers]);
 
+  const existingBillsList = useMemo(() => {
+    const q = loaderSearch.trim().toLowerCase();
+    const list = lookups?.existing_bills_index || [];
+    if (!q) return list.slice(0, 200);
+    return list
+      .filter((b) =>
+        [b.bill_number, b.consumer_account_no, b.bill_month, b.source_filename]
+          .filter(Boolean)
+          .some((v) => String(v).toLowerCase().includes(q))
+      )
+      .slice(0, 200);
+  }, [lookups?.existing_bills_index, loaderSearch]);
+
+  const existingReceiptsList = useMemo(() => {
+    const q = loaderSearch.trim().toLowerCase();
+    const list = lookups?.existing_receipts_index || [];
+    if (!q) return list.slice(0, 200);
+    return list
+      .filter((r) =>
+        [r.receipt_no, r.consumer_no, r.bill_month, r.source_pdf]
+          .filter(Boolean)
+          .some((v) => String(v).toLowerCase().includes(q))
+      )
+      .slice(0, 200);
+  }, [lookups?.existing_receipts_index, loaderSearch]);
+
+  const heldDraftsList = useMemo<ReviewQueueItem[]>(() => {
+    const q = loaderSearch.trim().toLowerCase();
+    const list = lookups?.held_drafts_index || [];
+    if (!q) return list;
+    return list.filter((h) =>
+      [h.bill_number, h.receipt_no, h.consumer_account_no, h.bill_month, h.exception_reason]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q))
+    );
+  }, [lookups?.held_drafts_index, loaderSearch]);
+
   const selectedBillConsumer = useMemo(
     () =>
       consumers.find(
@@ -330,6 +494,103 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
     if (!ac || !lookups?.unpaid_bills) return [];
     return lookups.unpaid_bills.filter((b) => String(b.consumer_account_no || '').trim() === ac);
   }, [lookups?.unpaid_bills, receiptForm.consumer_no]);
+
+  const exitEditMode = (resetForm = true) => {
+    setEditingTarget(null);
+    if (resetForm) {
+      setBillForm(createInitialBillForm());
+      setReceiptForm(createInitialReceiptForm());
+    }
+  };
+
+  const loadEntryForEdit = async (
+    kind: EntryMode,
+    status: 'POSTED' | 'HELD',
+    key: string,
+    snapshot?: Record<string, any>
+  ) => {
+    setFeedback(null);
+    setLoadingRecord(true);
+    try {
+      let rawRecord: Record<string, any> | null = null;
+      if (status === 'HELD') {
+        const matchHeld = (lookups?.held_drafts_index || []).find(
+          (h) => String(h.candidate_id) === String(key)
+        );
+        const merged = matchHeld
+          ? {
+              ...(matchHeld.raw_payload && typeof matchHeld.raw_payload === 'object'
+                ? matchHeld.raw_payload
+                : {}),
+              ...matchHeld,
+            }
+          : snapshot || null;
+        rawRecord = merged;
+      } else if (kind === 'BILL') {
+        try {
+          const res = await api.getBillByNumber(key);
+          rawRecord = res?.bill || null;
+        } catch {
+          rawRecord = snapshot || null;
+        }
+      } else {
+        try {
+          const res = await api.getReceiptByNumber(key);
+          rawRecord = res?.receipt || null;
+        } catch {
+          rawRecord = snapshot || null;
+        }
+      }
+
+      if (!rawRecord) {
+        setFeedback({
+          type: 'error',
+          text: `Could not load ${kind} #${key} details for editing.`,
+        });
+        return;
+      }
+
+      if (kind === 'BILL') {
+        const hydrated = mapRecordToBillForm(rawRecord);
+        setBillForm(hydrated);
+        setMode('BILL');
+        setEditingTarget({
+          kind: 'BILL',
+          status,
+          originalKey: key,
+          docLabel: hydrated.bill_number || key,
+        });
+      } else {
+        const hydrated = mapRecordToReceiptForm(rawRecord);
+        setReceiptForm(hydrated);
+        setMode('RECEIPT');
+        setEditingTarget({
+          kind: 'RECEIPT',
+          status,
+          originalKey: key,
+          docLabel: hydrated.receipt_no || key,
+        });
+      }
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    } finally {
+      setLoadingRecord(false);
+    }
+  };
+
+  const handleLoadFromSelector = () => {
+    if (!loaderSelectedKey) return;
+    if (loaderSource === 'BILLS') {
+      void loadEntryForEdit('BILL', 'POSTED', loaderSelectedKey);
+    } else if (loaderSource === 'RECEIPTS') {
+      void loadEntryForEdit('RECEIPT', 'POSTED', loaderSelectedKey);
+    } else {
+      const held = heldDraftsList.find((h) => h.candidate_id === loaderSelectedKey);
+      const isRcp = String(held?.item_kind || '').toUpperCase() === 'RECEIPT';
+      void loadEntryForEdit(isRcp ? 'RECEIPT' : 'BILL', 'HELD', loaderSelectedKey);
+    }
+  };
 
   const handleSelectBillConsumer = (ac: string) => {
     const clean = ac.trim();
@@ -366,7 +627,8 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
       consumer_no: clean,
       account_no: clean,
       category:
-        prof.tariff_category && ['PUBLIC LIGHT', 'SPECIFIED PUBLIC PURPOSE'].includes(String(prof.tariff_category).toUpperCase())
+        prof.tariff_category &&
+        ['PUBLIC LIGHT', 'SPECIFIED PUBLIC PURPOSE'].includes(String(prof.tariff_category).toUpperCase())
           ? prof.tariff_category
           : prev.category,
     }));
@@ -522,11 +784,20 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
     return out;
   };
 
-  const handleSubmitBill = async (action: 'post' | 'hold') => {
+  const upsertSessionEntry = (entry: SessionSubmission, oldDocOrId?: string) => {
+    setSessionEntries((prev) => {
+      const filtered = prev.filter(
+        (x) => x.id !== entry.id && (!oldDocOrId || (x.docNo !== oldDocOrId && x.id !== oldDocOrId))
+      );
+      return [entry, ...filtered];
+    });
+  };
+
+  const handleSubmitBill = async (action: 'post' | 'hold' | 'update') => {
     setFeedback(null);
     const payload = buildBillPayload();
-    if (!payload.bill_number && action === 'post') {
-      setFeedback({ type: 'error', text: 'Bill Number is required to post an Energy Bill.' });
+    if (!payload.bill_number && action !== 'hold') {
+      setFeedback({ type: 'error', text: 'Bill Number is required.' });
       return;
     }
     if (!payload.consumer_account_no) {
@@ -537,7 +808,7 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
       setFeedback({ type: 'error', text: 'Please select a Bill Month (MM/YYYY).' });
       return;
     }
-    if (action === 'post' && payload.total_amount_payable <= 0) {
+    if (action !== 'hold' && payload.total_amount_payable <= 0) {
       setFeedback({
         type: 'error',
         text: 'Total Amount Payable must be greater than ₹0.00 (use "Auto-Recalculate Totals" or enter amount).',
@@ -547,16 +818,39 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
 
     setSubmitting(action);
     try {
-      if (action === 'hold') {
-        const res = await api.holdManualEntry({
-          ...billForm,
+      const isEditingBill = editingTarget && editingTarget.kind === 'BILL';
+      if (isEditingBill && editingTarget.status === 'POSTED' && action === 'update') {
+        const res = await api.updateBill(editingTarget.originalKey, {
           ...payload,
-          item_kind: 'BILL',
-          exception_reason: payload.edit_notes || 'Manually held Energy Bill draft from Manual Entry Studio',
+          edit_notes: payload.edit_notes || 'Updated from Manual Entry Studio',
         });
-        setSessionEntries((prev) => [
+        const finalBillNo = String(res?.bill_number || payload.bill_number);
+        upsertSessionEntry(
           {
-            id: String(res.candidate_id || Date.now()),
+            id: `${finalBillNo}-${Date.now()}`,
+            kind: 'BILL',
+            status: 'POSTED',
+            docNo: finalBillNo,
+            consumerNo: payload.consumer_account_no,
+            billMonth: payload.bill_month,
+            amount: payload.total_amount_payable,
+            timestamp: new Date().toLocaleTimeString(),
+            note: `${payload.verification_status} · EDITED`,
+            payloadSnapshot: { ...billForm, ...payload, bill_number: finalBillNo },
+          },
+          editingTarget.originalKey
+        );
+        setEditingTarget(null);
+        setBillForm(createInitialBillForm());
+        setFeedback({
+          type: 'success',
+          text: `Updated Energy Bill #${finalBillNo} (A/C ${payload.consumer_account_no}, ${payload.bill_month}, ${fmtRs(payload.total_amount_payable)}) in Supabase.`,
+        });
+      } else if (isEditingBill && editingTarget.status === 'HELD' && action === 'hold') {
+        await api.updateReviewCandidate(editingTarget.originalKey, { ...billForm, ...payload, item_kind: 'BILL' });
+        upsertSessionEntry(
+          {
+            id: editingTarget.originalKey,
             kind: 'BILL',
             status: 'HELD',
             docNo: payload.bill_number || 'DRAFT',
@@ -564,17 +858,20 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
             billMonth: payload.bill_month,
             amount: payload.total_amount_payable,
             timestamp: new Date().toLocaleTimeString(),
-            note: 'Held in Review Queue',
+            note: 'Held Draft Updated',
+            payloadSnapshot: { ...billForm, ...payload },
           },
-          ...prev,
-        ]);
+          editingTarget.originalKey
+        );
+        setEditingTarget(null);
+        setBillForm(createInitialBillForm());
         setFeedback({
           type: 'success',
-          text: `Saved Bill ${payload.bill_number || '(Draft)'} for A/C ${payload.consumer_account_no} into Hold & Review Bucket.`,
+          text: `Updated Held Bill Draft ${payload.bill_number || editingTarget.originalKey} in Review Queue.`,
         });
-      } else {
-        await api.createBill(payload);
-        setSessionEntries((prev) => [
+      } else if (isEditingBill && editingTarget.status === 'HELD' && action === 'post') {
+        await api.postReviewCandidate(editingTarget.originalKey, { ...billForm, ...payload, item_kind: 'BILL' });
+        upsertSessionEntry(
           {
             id: `${payload.bill_number}-${Date.now()}`,
             kind: 'BILL',
@@ -584,10 +881,55 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
             billMonth: payload.bill_month,
             amount: payload.total_amount_payable,
             timestamp: new Date().toLocaleTimeString(),
-            note: payload.verification_status,
+            note: 'POSTED FROM DRAFT',
+            payloadSnapshot: { ...billForm, ...payload },
           },
-          ...prev,
-        ]);
+          editingTarget.originalKey
+        );
+        setEditingTarget(null);
+        setBillForm(createInitialBillForm());
+        setFeedback({
+          type: 'success',
+          text: `Verified & Posted Held Draft #${payload.bill_number} to official Energy Bills register.`,
+        });
+      } else if (action === 'hold') {
+        const res = await api.holdManualEntry({
+          ...billForm,
+          ...payload,
+          item_kind: 'BILL',
+          exception_reason: payload.edit_notes || 'Manually held Energy Bill draft from Manual Entry Studio',
+        });
+        const cid = String(res.candidate_id || Date.now());
+        upsertSessionEntry({
+          id: cid,
+          kind: 'BILL',
+          status: 'HELD',
+          docNo: payload.bill_number || 'DRAFT',
+          consumerNo: payload.consumer_account_no,
+          billMonth: payload.bill_month,
+          amount: payload.total_amount_payable,
+          timestamp: new Date().toLocaleTimeString(),
+          note: 'Held in Review Queue',
+          payloadSnapshot: { ...billForm, ...payload },
+        });
+        setFeedback({
+          type: 'success',
+          text: `Saved Bill ${payload.bill_number || '(Draft)'} for A/C ${payload.consumer_account_no} into Hold & Review Bucket.`,
+        });
+      } else {
+        await api.createBill(payload);
+        upsertSessionEntry({
+          id: `${payload.bill_number}-${Date.now()}`,
+          kind: 'BILL',
+          status: 'POSTED',
+          docNo: payload.bill_number,
+          consumerNo: payload.consumer_account_no,
+          billMonth: payload.bill_month,
+          amount: payload.total_amount_payable,
+          timestamp: new Date().toLocaleTimeString(),
+          note: payload.verification_status,
+          payloadSnapshot: { ...billForm, ...payload },
+        });
         setFeedback({
           type: 'success',
           text: `Posted Energy Bill #${payload.bill_number} (A/C ${payload.consumer_account_no}, ${payload.bill_month}, ${fmtRs(payload.total_amount_payable)}) to Supabase.`,
@@ -621,22 +963,22 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
     } catch (err: any) {
       setFeedback({
         type: 'error',
-        text: err?.message || `Failed to ${action === 'hold' ? 'hold' : 'post'} Energy Bill.`,
+        text: err?.message || `Failed to save Energy Bill.`,
       });
     } finally {
       setSubmitting(null);
     }
   };
 
-  const handleSubmitReceipt = async (action: 'post' | 'hold') => {
+  const handleSubmitReceipt = async (action: 'post' | 'hold' | 'update') => {
     setFeedback(null);
     const rNo = String(receiptForm.receipt_no || '').trim();
     const cNo = String(receiptForm.consumer_no || '').trim();
     const bm = String(receiptForm.bill_month || '').trim();
     const amt = Number(toNum(receiptForm.amount_paid).toFixed(2));
 
-    if (!rNo && action === 'post') {
-      setFeedback({ type: 'error', text: 'Receipt Number is required to post a Payment Receipt.' });
+    if (!rNo && action !== 'hold') {
+      setFeedback({ type: 'error', text: 'Receipt Number is required.' });
       return;
     }
     if (!cNo) {
@@ -647,7 +989,7 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
       setFeedback({ type: 'error', text: 'Please select a Bill Month (MM/YYYY).' });
       return;
     }
-    if (action === 'post' && amt <= 0) {
+    if (action !== 'hold' && amt <= 0) {
       setFeedback({ type: 'error', text: 'Amount Paid (₹) must be greater than zero.' });
       return;
     }
@@ -668,19 +1010,41 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
 
     setSubmitting(action);
     try {
-      if (action === 'hold') {
-        const res = await api.holdManualEntry({
+      const isEditingRcp = editingTarget && editingTarget.kind === 'RECEIPT';
+      if (isEditingRcp && editingTarget.status === 'POSTED' && action === 'update') {
+        const res = await api.updateReceipt(editingTarget.originalKey, payload);
+        const finalRNo = String(res?.receipt_no || payload.receipt_no);
+        upsertSessionEntry(
+          {
+            id: `${finalRNo}-${Date.now()}`,
+            kind: 'RECEIPT',
+            status: 'POSTED',
+            docNo: finalRNo,
+            consumerNo: cNo,
+            billMonth: bm,
+            amount: amt,
+            timestamp: new Date().toLocaleTimeString(),
+            note: `${payload.payment_type} · EDITED`,
+            payloadSnapshot: { ...receiptForm, ...payload, receipt_no: finalRNo },
+          },
+          editingTarget.originalKey
+        );
+        setEditingTarget(null);
+        setReceiptForm(createInitialReceiptForm());
+        setFeedback({
+          type: 'success',
+          text: `Updated Payment Receipt #${finalRNo} (A/C ${cNo}, ${bm}, ${fmtRs(amt)}) in Supabase.`,
+        });
+      } else if (isEditingRcp && editingTarget.status === 'HELD' && action === 'hold') {
+        await api.updateReviewCandidate(editingTarget.originalKey, {
           ...receiptForm,
           ...payload,
           consumer_account_no: cNo,
           item_kind: 'RECEIPT',
-          exception_reason:
-            String(receiptForm.edit_notes || '').trim() ||
-            'Manually held Payment Receipt draft from Manual Entry Studio',
         });
-        setSessionEntries((prev) => [
+        upsertSessionEntry(
           {
-            id: String(res.candidate_id || Date.now()),
+            id: editingTarget.originalKey,
             kind: 'RECEIPT',
             status: 'HELD',
             docNo: rNo || 'DRAFT',
@@ -688,17 +1052,25 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
             billMonth: bm,
             amount: amt,
             timestamp: new Date().toLocaleTimeString(),
-            note: 'Held in Review Queue',
+            note: 'Held Receipt Updated',
+            payloadSnapshot: { ...receiptForm, ...payload },
           },
-          ...prev,
-        ]);
+          editingTarget.originalKey
+        );
+        setEditingTarget(null);
+        setReceiptForm(createInitialReceiptForm());
         setFeedback({
           type: 'success',
-          text: `Saved Receipt ${rNo || '(Draft)'} for A/C ${cNo} into Hold & Review Bucket.`,
+          text: `Updated Held Receipt Draft ${rNo || editingTarget.originalKey} in Review Queue.`,
         });
-      } else {
-        await api.createReceipt(payload);
-        setSessionEntries((prev) => [
+      } else if (isEditingRcp && editingTarget.status === 'HELD' && action === 'post') {
+        await api.postReviewCandidate(editingTarget.originalKey, {
+          ...receiptForm,
+          ...payload,
+          consumer_account_no: cNo,
+          item_kind: 'RECEIPT',
+        });
+        upsertSessionEntry(
           {
             id: `${rNo}-${Date.now()}`,
             kind: 'RECEIPT',
@@ -708,10 +1080,58 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
             billMonth: bm,
             amount: amt,
             timestamp: new Date().toLocaleTimeString(),
-            note: payload.payment_type,
+            note: `${payload.payment_type} · POSTED FROM DRAFT`,
+            payloadSnapshot: { ...receiptForm, ...payload },
           },
-          ...prev,
-        ]);
+          editingTarget.originalKey
+        );
+        setEditingTarget(null);
+        setReceiptForm(createInitialReceiptForm());
+        setFeedback({
+          type: 'success',
+          text: `Verified & Posted Held Receipt #${rNo} to Supabase.`,
+        });
+      } else if (action === 'hold') {
+        const res = await api.holdManualEntry({
+          ...receiptForm,
+          ...payload,
+          consumer_account_no: cNo,
+          item_kind: 'RECEIPT',
+          exception_reason:
+            String(receiptForm.edit_notes || '').trim() ||
+            'Manually held Payment Receipt draft from Manual Entry Studio',
+        });
+        const cid = String(res.candidate_id || Date.now());
+        upsertSessionEntry({
+          id: cid,
+          kind: 'RECEIPT',
+          status: 'HELD',
+          docNo: rNo || 'DRAFT',
+          consumerNo: cNo,
+          billMonth: bm,
+          amount: amt,
+          timestamp: new Date().toLocaleTimeString(),
+          note: 'Held in Review Queue',
+          payloadSnapshot: { ...receiptForm, ...payload },
+        });
+        setFeedback({
+          type: 'success',
+          text: `Saved Receipt ${rNo || '(Draft)'} for A/C ${cNo} into Hold & Review Bucket.`,
+        });
+      } else {
+        await api.createReceipt(payload);
+        upsertSessionEntry({
+          id: `${rNo}-${Date.now()}`,
+          kind: 'RECEIPT',
+          status: 'POSTED',
+          docNo: rNo,
+          consumerNo: cNo,
+          billMonth: bm,
+          amount: amt,
+          timestamp: new Date().toLocaleTimeString(),
+          note: payload.payment_type,
+          payloadSnapshot: { ...receiptForm, ...payload },
+        });
         setFeedback({
           type: 'success',
           text: `Posted Payment Receipt #${rNo} (A/C ${cNo}, ${bm}, ${fmtRs(amt)}) to Supabase.`,
@@ -728,7 +1148,7 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
     } catch (err: any) {
       setFeedback({
         type: 'error',
-        text: err?.message || `Failed to ${action === 'hold' ? 'hold' : 'post'} Payment Receipt.`,
+        text: err?.message || `Failed to save Payment Receipt.`,
       });
     } finally {
       setSubmitting(null);
@@ -737,6 +1157,8 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
 
   const dd = lookups?.dropdowns;
   const activeConsumerMeta = mode === 'BILL' ? selectedBillConsumer : selectedReceiptConsumer;
+  const isEditingActiveBill = editingTarget && editingTarget.kind === 'BILL';
+  const isEditingActiveRcp = editingTarget && editingTarget.kind === 'RECEIPT';
 
   return (
     <div className="p-2 sm:p-4 space-y-5 max-w-7xl mx-auto text-xs">
@@ -757,7 +1179,7 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
               </span>
             </div>
             <p className="text-xs sm:text-sm text-slate-400 mt-1">
-              Extraction-layout manual entry with dropdown selectors for classification/master fields, auto-filled consumer profiles, live formula checks, and amount entry.
+              Create or edit Energy Bills &amp; Payment Receipts using extraction-layout dropdowns, auto-filled consumer profiles, live formula checks, and amount fields.
             </p>
           </div>
         </div>
@@ -770,7 +1192,7 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingLookups ? 'animate-spin' : ''}`} />
-            Refresh Dropdowns
+            Refresh Lookups
           </button>
           {onNavigateToCrud && (
             <button
@@ -791,6 +1213,8 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
             type="button"
             onClick={() => {
               setMode('BILL');
+              setLoaderSource('BILLS');
+              setLoaderSelectedKey('');
               setFeedback(null);
             }}
             className={`px-4 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 transition ${
@@ -806,6 +1230,8 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
             type="button"
             onClick={() => {
               setMode('RECEIPT');
+              setLoaderSource('RECEIPTS');
+              setLoaderSelectedKey('');
               setFeedback(null);
             }}
             className={`px-4 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 transition ${
@@ -834,6 +1260,102 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
           )}
         </div>
       </div>
+
+      {/* Find & Load Existing Entry to Edit Bar */}
+      <div className="bg-slate-900/75 border border-sky-500/30 rounded-2xl p-3.5 flex flex-col lg:flex-row lg:items-center gap-3">
+        <div className="flex items-center gap-2 shrink-0 text-sky-300 font-bold">
+          <Edit3 className="w-4 h-4" />
+          <span>Edit Existing / Submitted Entry:</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 flex-1">
+          <select
+            aria-label="Select record source to edit"
+            value={loaderSource}
+            onChange={(e) => {
+              setLoaderSource(e.target.value as 'BILLS' | 'RECEIPTS' | 'HELD');
+              setLoaderSelectedKey('');
+            }}
+            className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-100"
+          >
+            <option value="BILLS">Posted Bills ({lookups?.existing_bills_index?.length ?? 0})</option>
+            <option value="RECEIPTS">Posted Receipts ({lookups?.existing_receipts_index?.length ?? 0})</option>
+            <option value="HELD">Held Drafts ({lookups?.held_drafts_index?.length ?? 0})</option>
+          </select>
+
+          <div className="relative min-w-[180px]">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={loaderSearch}
+              onChange={(e) => setLoaderSearch(e.target.value)}
+              placeholder="Search Bill #, Receipt #, A/C..."
+              className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-8 pr-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+            />
+          </div>
+
+          <select
+            aria-label="Choose record to edit"
+            value={loaderSelectedKey}
+            onChange={(e) => setLoaderSelectedKey(e.target.value)}
+            className="flex-1 min-w-[260px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-100 font-mono"
+          >
+            <option value="">-- Select record to load for correction --</option>
+            {loaderSource === 'BILLS' &&
+              existingBillsList.map((b) => (
+                <option key={b.bill_number} value={b.bill_number}>
+                  {b.bill_number} · A/C {b.consumer_account_no} · {b.bill_month} · {fmtRs(b.total_amount_payable)} ({b.source_filename})
+                </option>
+              ))}
+            {loaderSource === 'RECEIPTS' &&
+              existingReceiptsList.map((r) => (
+                <option key={r.receipt_no} value={r.receipt_no}>
+                  {r.receipt_no} · A/C {r.consumer_no} · {r.bill_month} · {fmtRs(r.amount_paid)} ({r.source_pdf})
+                </option>
+              ))}
+            {loaderSource === 'HELD' &&
+              heldDraftsList.map((h) => (
+                <option key={h.candidate_id} value={h.candidate_id}>
+                  [{h.item_kind || 'BILL'}] {h.receipt_no || h.bill_number || h.candidate_id} · A/C {h.consumer_account_no || '—'} · {h.bill_month || '—'} · {fmtRs(h.amount)}
+                </option>
+              ))}
+          </select>
+
+          <button
+            type="button"
+            disabled={!loaderSelectedKey || loadingRecord}
+            onClick={handleLoadFromSelector}
+            className="px-3.5 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer transition shrink-0"
+          >
+            <Edit3 className="w-3.5 h-3.5" />
+            {loadingRecord ? 'Loading...' : 'Load for Edit'}
+          </button>
+        </div>
+      </div>
+
+      {/* Active Edit Mode Banner */}
+      {editingTarget && (
+        <div className="p-3.5 rounded-2xl bg-sky-950/50 border border-sky-400/50 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sky-200 font-bold">
+            <Edit3 className="w-4 h-4 text-sky-400 shrink-0" />
+            <span>
+              EDITING {editingTarget.status === 'HELD' ? 'HELD DRAFT' : 'POSTED RECORD'}:{' '}
+              {editingTarget.kind} #{editingTarget.docLabel}
+            </span>
+            <span className="text-[11px] font-normal text-sky-300/80">
+              (Corrections will update Supabase in place, including Bill/Receipt #, Consumer, Month, Dropdowns &amp; Amounts)
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => exitEditMode(true)}
+            className="px-3 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+            Cancel Edit (New Entry)
+          </button>
+        </div>
+      )}
 
       {/* Feedback */}
       {feedback && (
@@ -1304,37 +1826,55 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
           <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-800">
             <button
               type="button"
-              onClick={() => setBillForm(createInitialBillForm())}
+              onClick={() => (isEditingActiveBill ? exitEditMode(true) : setBillForm(createInitialBillForm()))}
               disabled={submitting !== null}
               className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              Reset Bill Form
+              {isEditingActiveBill ? 'Cancel Edit' : 'Reset Bill Form'}
             </button>
             <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => void handleSubmitBill('hold')}
-                disabled={submitting !== null}
-                className="px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <Save className="w-3.5 h-3.5" />
-                {submitting === 'hold' ? 'Holding Draft...' : 'Save to Hold & Review Bucket'}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSubmitBill('post')}
-                disabled={submitting !== null}
-                className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black inline-flex items-center gap-1.5 shadow-lg shadow-emerald-500/20 cursor-pointer disabled:opacity-50"
-              >
-                <Send className="w-3.5 h-3.5" />
-                {submitting === 'post' ? 'Posting Bill...' : 'Verify & Post Energy Bill'}
-              </button>
+              {isEditingActiveBill && editingTarget.status === 'POSTED' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleSubmitBill('update')}
+                  disabled={submitting !== null}
+                  className="px-5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-black inline-flex items-center gap-1.5 shadow-lg shadow-sky-500/20 cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {submitting === 'update' ? 'Updating Bill...' : 'Update Energy Bill in Database'}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleSubmitBill('hold')}
+                    disabled={submitting !== null}
+                    className="px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {submitting === 'hold'
+                      ? 'Saving Draft...'
+                      : isEditingActiveBill
+                      ? 'Save Held Draft Edits'
+                      : 'Save to Hold & Review Bucket'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSubmitBill('post')}
+                    disabled={submitting !== null}
+                    className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black inline-flex items-center gap-1.5 shadow-lg shadow-emerald-500/20 cursor-pointer disabled:opacity-50"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    {submitting === 'post' ? 'Posting Bill...' : 'Verify & Post Energy Bill'}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
       ) : (
-        /* Payment Receipt Manual Entry Form (same extraction receipt layout with dropdowns) */
+        /* Payment Receipt Manual Entry Form */
         <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 space-y-5 shadow-xl">
           <div className="flex items-center justify-between border-b border-slate-800 pb-3">
             <div>
@@ -1495,7 +2035,7 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
             </div>
           </div>
 
-          {/* Pending Unpaid Bills Helper for Selected Consumer */}
+          {/* Pending Unpaid Bills Helper */}
           {matchingUnpaidBills.length > 0 && (
             <div className="p-3.5 rounded-2xl bg-amber-950/25 border border-amber-500/30 space-y-2">
               <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
@@ -1526,45 +2066,63 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
           <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-800">
             <button
               type="button"
-              onClick={() => setReceiptForm(createInitialReceiptForm())}
+              onClick={() => (isEditingActiveRcp ? exitEditMode(true) : setReceiptForm(createInitialReceiptForm()))}
               disabled={submitting !== null}
               className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              Reset Receipt Form
+              {isEditingActiveRcp ? 'Cancel Edit' : 'Reset Receipt Form'}
             </button>
             <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => void handleSubmitReceipt('hold')}
-                disabled={submitting !== null}
-                className="px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <Save className="w-3.5 h-3.5" />
-                {submitting === 'hold' ? 'Holding Draft...' : 'Save to Hold & Review Bucket'}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSubmitReceipt('post')}
-                disabled={submitting !== null}
-                className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-black inline-flex items-center gap-1.5 shadow-lg shadow-indigo-500/20 cursor-pointer disabled:opacity-50"
-              >
-                <Send className="w-3.5 h-3.5" />
-                {submitting === 'post' ? 'Posting Receipt...' : 'Post Payment Receipt'}
-              </button>
+              {isEditingActiveRcp && editingTarget.status === 'POSTED' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleSubmitReceipt('update')}
+                  disabled={submitting !== null}
+                  className="px-5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-black inline-flex items-center gap-1.5 shadow-lg shadow-sky-500/20 cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {submitting === 'update' ? 'Updating Receipt...' : 'Update Payment Receipt in Database'}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleSubmitReceipt('hold')}
+                    disabled={submitting !== null}
+                    className="px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {submitting === 'hold'
+                      ? 'Saving Draft...'
+                      : isEditingActiveRcp
+                      ? 'Save Held Draft Edits'
+                      : 'Save to Hold & Review Bucket'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSubmitReceipt('post')}
+                    disabled={submitting !== null}
+                    className="px-5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-black inline-flex items-center gap-1.5 shadow-lg shadow-indigo-500/20 cursor-pointer disabled:opacity-50"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    {submitting === 'post' ? 'Posting Receipt...' : 'Post Payment Receipt'}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* Session Submissions Log */}
+      {/* Session Submissions Log with 1-Click Edit Button */}
       {sessionEntries.length > 0 && (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
           <div className="px-5 py-3 border-b border-slate-800 flex items-center justify-between">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
               Recent Entries Submitted This Session ({sessionEntries.length})
             </h3>
-            <span className="text-[11px] text-slate-500">Synced with Supabase</span>
+            <span className="text-[11px] text-slate-500">Click Edit on any row to fix mistakes in place</span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
@@ -1577,6 +2135,7 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
                   <th className="px-4 py-2.5">Bill Month</th>
                   <th className="px-4 py-2.5 text-right">Amount (₹)</th>
                   <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70 font-mono">
@@ -1600,6 +2159,24 @@ export const ManualEntryView: React.FC<ManualEntryViewProps> = ({ onNavigateToCr
                       >
                         {item.status} · {item.note}
                       </span>
+                    </td>
+                    <td className="px-4 py-2 text-right font-sans">
+                      <button
+                        type="button"
+                        disabled={loadingRecord}
+                        onClick={() =>
+                          void loadEntryForEdit(
+                            item.kind,
+                            item.status,
+                            item.status === 'HELD' ? item.id : item.docNo,
+                            item.payloadSnapshot
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-sky-500/15 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 cursor-pointer transition"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        Edit
+                      </button>
                     </td>
                   </tr>
                 ))}

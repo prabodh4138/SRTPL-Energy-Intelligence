@@ -308,6 +308,23 @@ export interface ManualEntryLookupsResponse {
   }>;
   consumer_profiles: Record<string, Record<string, any>>;
   unpaid_bills: Consumer60BilledItem[];
+  existing_bills_index?: Array<{
+    bill_number: string;
+    consumer_account_no: string;
+    bill_month: string;
+    total_amount_payable: number;
+    verification_status: string;
+    source_filename: string;
+  }>;
+  existing_receipts_index?: Array<{
+    receipt_no: string;
+    consumer_no: string;
+    bill_month: string;
+    amount_paid: number;
+    payment_type: string;
+    source_pdf: string;
+  }>;
+  held_drafts_index?: ReviewQueueItem[];
   dropdowns: {
     bill_months: string[];
     bill_basis: string[];

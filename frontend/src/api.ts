@@ -729,6 +729,9 @@ export const api = {
   getBillByNumber: (billNumber: string) =>
     fetchGetJson(buildUrl(`/bills/register/${encodeURIComponent(billNumber)}`)),
 
+  getReceiptByNumber: (receiptNo: string) =>
+    fetchGetJson(buildUrl(`/bills/receipts/${encodeURIComponent(receiptNo)}`)),
+
   getManualEntryLookups: (forceRefresh = false): Promise<ManualEntryLookupsResponse> =>
     fetchGetJson(buildUrl('/bills/manual-entry/lookups'), {
       bypassCache: forceRefresh,
