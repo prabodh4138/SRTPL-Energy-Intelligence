@@ -28,6 +28,38 @@ interface CrudProps {
 const fmtMoney = (n?: number | null) =>
   `₹${(Number(n) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+const deriveIndianFinancialYear = (rawMonth: string, fallback = '2026-27'): string => {
+  const s = String(rawMonth || '').trim();
+  if (!s) return fallback;
+  let mm: number | null = null;
+  let yyyy: number | null = null;
+  const std = s.match(/^(\d{1,2})[/-](\d{4})$/);
+  const iso = s.match(/^(\d{4})[/-](\d{1,2})/);
+  if (std) {
+    mm = parseInt(std[1], 10);
+    yyyy = parseInt(std[2], 10);
+  } else if (iso) {
+    yyyy = parseInt(iso[1], 10);
+    mm = parseInt(iso[2], 10);
+  } else {
+    const txt = s.match(/([A-Za-z]+)[^0-9]*(\d{2,4})/);
+    if (txt) {
+      const idx = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+        .indexOf(txt[1].slice(0, 3).toLowerCase());
+      if (idx >= 0) {
+        mm = idx + 1;
+        const yrNum = parseInt(txt[2], 10);
+        yyyy = yrNum < 100 ? 2000 + yrNum : yrNum;
+      }
+    }
+  }
+  if (mm !== null && yyyy !== null && mm >= 1 && mm <= 12) {
+    const sy = mm >= 4 ? yyyy : yyyy - 1;
+    return `${sy}-${String((sy + 1) % 100).padStart(2, '0')}`;
+  }
+  return fallback;
+};
+
 export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills' }) => {
   const [activeTab, setActiveTab] = useState<'bills' | 'receipts' | 'consumers' | 'budgets'>(initialTab);
   const [loading, setLoading] = useState(false);
@@ -484,7 +516,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
     setSaving(true);
     try {
       await api.upsertBudget({
-        financial_year: budgetModal.financial_year || '2026-27',
+        financial_year: budgetModal.financial_year || deriveIndianFinancialYear(budgetModal.bill_month),
         bill_month: budgetModal.bill_month,
         toll_plaza_id: budgetModal.toll_plaza_id || 'TP01',
         bill_type: budgetModal.bill_type || 'ALL',
@@ -1863,7 +1895,14 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                 <input
                   required
                   value={budgetModal.bill_month}
-                  onChange={(e) => setBudgetModal({ ...budgetModal, bill_month: e.target.value })}
+                  onChange={(e) => {
+                    const nextMonth = e.target.value;
+                    setBudgetModal({
+                      ...budgetModal,
+                      bill_month: nextMonth,
+                      financial_year: deriveIndianFinancialYear(nextMonth, budgetModal.financial_year || '2026-27'),
+                    });
+                  }}
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
                 />
               </div>

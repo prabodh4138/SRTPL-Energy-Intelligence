@@ -176,6 +176,50 @@ DROP VIEW IF EXISTS public.vw_rebate_performance CASCADE;
 DROP VIEW IF EXISTS public.v_energy_bills_master CASCADE;
 DROP VIEW IF EXISTS public.vw_official_bill_register CASCADE;
 
+CREATE OR REPLACE FUNCTION public.fn_derive_financial_year(raw_val text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path TO ''
+AS $function$
+DECLARE
+    s TEXT; m TEXT[]; mon_txt TEXT; mm INT; yyyy INT; sy INT;
+BEGIN
+    IF raw_val IS NULL THEN RETURN '2026-27'; END IF;
+    s := pg_catalog.btrim(raw_val);
+    IF s = '' OR pg_catalog.lower(s) IN ('—', '-', '?', 'none', 'nan', 'nat', 'null') THEN RETURN '2026-27'; END IF;
+    m := pg_catalog.regexp_match(s, '^(\d{1,2})[-/](\d{4})$');
+    IF m IS NOT NULL THEN mm := m[1]::INT; yyyy := m[2]::INT;
+    ELSE
+        m := pg_catalog.regexp_match(s, '^(\d{4})[-/](\d{1,2})');
+        IF m IS NOT NULL THEN yyyy := m[1]::INT; mm := m[2]::INT;
+        ELSE
+            m := pg_catalog.regexp_match(s, '([A-Za-z]+)[^0-9]*(\d{2,4})');
+            IF m IS NOT NULL THEN
+                mon_txt := pg_catalog.lower(m[1]);
+                mm := CASE
+                    WHEN mon_txt LIKE 'jan%' THEN 1 WHEN mon_txt LIKE 'feb%' THEN 2 WHEN mon_txt LIKE 'mar%' THEN 3
+                    WHEN mon_txt LIKE 'apr%' THEN 4 WHEN mon_txt LIKE 'may%' THEN 5 WHEN mon_txt LIKE 'jun%' THEN 6
+                    WHEN mon_txt LIKE 'jul%' THEN 7 WHEN mon_txt LIKE 'aug%' THEN 8 WHEN mon_txt LIKE 'sep%' THEN 9
+                    WHEN mon_txt LIKE 'oct%' THEN 10 WHEN mon_txt LIKE 'nov%' THEN 11 WHEN mon_txt LIKE 'dec%' THEN 12
+                    ELSE NULL END;
+                yyyy := m[2]::INT; IF yyyy < 100 THEN yyyy := 2000 + yyyy; END IF;
+            ELSE
+                m := pg_catalog.regexp_match(s, '^(\d{1,2})[-/](\d{2})$');
+                IF m IS NOT NULL THEN mm := m[1]::INT; yyyy := 2000 + m[2]::INT; END IF;
+            END IF;
+        END IF;
+    END IF;
+    IF mm IS NOT NULL AND yyyy IS NOT NULL AND mm BETWEEN 1 AND 12 AND yyyy BETWEEN 1900 AND 2100 THEN
+        sy := CASE WHEN mm >= 4 THEN yyyy ELSE yyyy - 1 END;
+        RETURN sy::TEXT || '-' || pg_catalog.right((sy + 1)::TEXT, 2);
+    END IF;
+    m := pg_catalog.regexp_match(s, '(20\d{2})');
+    IF m IS NOT NULL THEN sy := m[1]::INT; RETURN sy::TEXT || '-' || pg_catalog.right((sy + 1)::TEXT, 2); END IF;
+    RETURN '2026-27';
+END;
+$function$;
+
 CREATE VIEW public.vw_official_bill_register AS
 WITH receipt_agg AS (
     SELECT 
@@ -231,11 +275,7 @@ SELECT
     ) AS sanctioned_load_kw,
     COALESCE(m.location, 'Corridor Lighting') AS location,
     b.bill_month,
-    CASE 
-        WHEN b.bill_month ILIKE '%2026%' OR b.bill_month ILIKE '%26%' THEN '2026-27'
-        WHEN b.bill_month ILIKE '%2025%' OR b.bill_month ILIKE '%25%' THEN '2025-26'
-        ELSE '2026-27'
-    END AS financial_year,
+    public.fn_derive_financial_year(b.bill_month::text) AS financial_year,
     b.bill_period,
     b.bill_days,
     COALESCE(b.bill_basis, 'ACTUAL') AS bill_basis,

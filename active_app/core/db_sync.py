@@ -5761,7 +5761,7 @@ def _build_unified_billing_kpi_dataset() -> pd.DataFrame:
 
             p_stat = "PAID" if (bal <= 1.0 and paid > 0) else ("PARTIAL" if paid > 0 else "UNPAID")
 
-            fy = "2026-27" if ("2026" in b_month or "26" in b_month) else ("2025-26" if ("2025" in b_month or "25" in b_month) else "2026-27")
+            fy = derive_financial_year(b_month)
 
             reb = _clean_kpi_num(r.get("prompt_rebate") or (ec * 0.015 if ec > 0 else 0.0))
 
@@ -6141,7 +6141,7 @@ def _build_unified_billing_kpi_dataset() -> pd.DataFrame:
 
                 "bill_present": "GENERATED",
 
-                "financial_year": "2026-27" if ("2026" in b_month or "26" in b_month) else "2025-26",
+                "financial_year": derive_financial_year(b_month),
 
                 "prompt_rebate": 0.0,
 
@@ -6411,6 +6411,12 @@ def _ensure_official_register_columns(df: pd.DataFrame) -> pd.DataFrame:
     for r in df.to_dict(orient="records"):
 
         ac = str(r.get("consumer_account_no") or r.get("Consumer A/c No.") or r.get("account_no") or "").strip()
+
+        b_mo_raw = str(r.get("bill_month") or r.get("Bill Month") or "").strip()
+        existing_fy = str(r.get("financial_year") or r.get("Financial Year") or "2026-27").strip()
+        fy_val = derive_financial_year(b_mo_raw, default_fy=existing_fy or "2026-27")
+        r["financial_year"] = fy_val
+        r["Financial Year"] = fy_val
 
         tariff = str(r.get("tariff_category") or r.get("Tariff Category") or "").strip().upper()
 
@@ -6767,6 +6773,7 @@ def _ensure_official_register_columns(df: pd.DataFrame) -> pd.DataFrame:
         r["Meter Rent (₹)"] = r["meter_rent"]
         r["Customer Service (₹)"] = r["customer_service_charge"]
         r["Location"] = str(r.get("location") or prof.get("section") or "—")
+        r["source_filename"] = str(r.get("source_filename") or "Unknown_Bill.pdf")
         r["Source File"] = r["source_filename"]
         r["Bill Period"] = str(r.get("bill_period") or "—")
         r["Bill Days"] = str(r.get("bill_days") or "—")
@@ -7039,6 +7046,58 @@ def _safe_norm_month(raw_month: Any) -> str:
         return norm or s
     except Exception:
         return s
+
+
+_FY_MONTH_TEXT_MAP = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def derive_financial_year(raw_month: Any, default_fy: str = "2026-27") -> str:
+    """Derive Indian Financial Year (April-March) as 'YYYY-YY' from any bill_month string."""
+    s = str(raw_month or "").strip()
+    if not s or s.lower() in {"—", "-", "?", "none", "nan", "nat", "null"}:
+        return default_fy
+
+    mm: int | None = None
+    yyyy: int | None = None
+
+    norm = _safe_norm_month(s)
+    m_std = re.match(r"^(\d{1,2})/(\d{4})$", norm)
+    if m_std:
+        cand_m, cand_y = int(m_std.group(1)), int(m_std.group(2))
+        if 1 <= cand_m <= 12 and 1900 <= cand_y <= 2100:
+            mm, yyyy = cand_m, cand_y
+
+    if mm is None or yyyy is None:
+        m_txt = re.search(r"([A-Za-z]+)[^0-9]*(\d{2,4})", s)
+        if m_txt:
+            cand_m = _FY_MONTH_TEXT_MAP.get(m_txt.group(1)[:3].lower())
+            if cand_m:
+                cand_y = int(m_txt.group(2))
+                if cand_y < 100:
+                    cand_y += 2000
+                if 1900 <= cand_y <= 2100:
+                    mm, yyyy = cand_m, cand_y
+
+    if mm is None or yyyy is None:
+        m_short = re.match(r"^(\d{1,2})[-/](\d{2})$", s)
+        if m_short:
+            cand_m, cand_y = int(m_short.group(1)), 2000 + int(m_short.group(2))
+            if 1 <= cand_m <= 12:
+                mm, yyyy = cand_m, cand_y
+
+    if mm is not None and yyyy is not None:
+        start_year = yyyy if mm >= 4 else yyyy - 1
+        return f"{start_year}-{(start_year + 1) % 100:02d}"
+
+    m_yr = re.search(r"\b(20\d{2})\b", s)
+    if m_yr:
+        yr = int(m_yr.group(1))
+        return f"{yr}-{(yr + 1) % 100:02d}"
+
+    return default_fy
 
 
 def _sync_review_queue_db_row(cand: dict[str, Any]) -> dict[str, Any]:
@@ -8380,10 +8439,11 @@ def get_budget_vs_actual() -> pd.DataFrame:
             paid_amt = float(sub["amount_paid"].sum()) if not sub.empty else 0.0
             var_amt = act_amt - b_amt
             var_pct = round((var_amt / b_amt) * 100.0, 2) if b_amt > 0 else 0.0
+            b_mo = _safe_norm_month(sub["bill_month"].iloc[0]) if "bill_month" in sub.columns and not sub.empty else "09/2026"
             rows.append({
                 "toll_plaza_id": plz,
-                "bill_month": "Sep 2026",
-                "financial_year": "2026-27",
+                "bill_month": b_mo if not sub.empty else "Sep 2026",
+                "financial_year": derive_financial_year(b_mo),
                 "approved_budget": b_amt,
                 "actual_billed_amount": act_amt,
                 "actual_paid_amount": paid_amt,
@@ -8577,7 +8637,7 @@ def get_rebate_performance() -> pd.DataFrame:
             lost = float(sub["rebate_loss"].sum()) if "rebate_loss" in sub.columns else max(0.0, elig - availed)
             rate = round((availed / elig) * 100.0, 2) if elig > 0 else 0.0
             b_mo = str(sub["bill_month"].iloc[0]) if "bill_month" in sub.columns and not sub.empty else "02/2026"
-            f_yr = str(sub.get("financial_year", pd.Series(["2026-27"])).iloc[0])
+            f_yr = derive_financial_year(b_mo)
             rows.append({
                 "toll_plaza_id": plz,
                 "bill_month": b_mo,

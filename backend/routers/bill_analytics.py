@@ -21,14 +21,14 @@ from backend.services.bill_analytics_service import (
     _clean_records,
     compute_comprehensive_bill_analytics,
 )
-from core.db_sync import get_audit_events, invalidate_db_caches, log_audit_event
+from core.db_sync import derive_financial_year, get_audit_events, invalidate_db_caches, log_audit_event
 from core.supabase_manager import get_supabase_client
 
 router = APIRouter(prefix="/api/bills", tags=["Bill Analytics & Budgets"])
 
 
 class BudgetUpsertPayload(BaseModel):
-    financial_year: str = "2026-27"
+    financial_year: str = ""
     bill_month: str
     toll_plaza_id: str = "TP01"
     bill_type: str = "ALL"
@@ -90,7 +90,7 @@ def upsert_monthly_budget(payload: BudgetUpsertPayload) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="Supabase connection unavailable.")
 
     record = {
-        "financial_year": payload.financial_year.strip() or "2026-27",
+        "financial_year": payload.financial_year.strip() or derive_financial_year(bill_month),
         "bill_month": bill_month,
         "toll_plaza_id": payload.toll_plaza_id.strip().upper(),
         "bill_type": payload.bill_type.strip().upper(),

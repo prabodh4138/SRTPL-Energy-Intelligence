@@ -1262,3 +1262,90 @@ def test_manual_entry_edit_lookup_and_rename_mocked():
         r_dup = client.put("/api/bills/register/MAN-TYPO-1", json={"bill_number": "EXISTING-2"})
         assert r_dup.status_code == 409
 
+
+def test_indian_financial_year_april_to_march_mapping():
+    """Verify April-March Indian Financial Year mapping across all formats, register cleanup, and budgets."""
+    import pandas as pd
+    from core.db_sync import _ensure_official_register_columns, derive_financial_year
+
+    # 1. Exact April-March boundary matrix across MM/YYYY, YYYY/MM, YYYY-MM, Mon YYYY, Mon-YY
+    expected_pairs = [
+        ("04/2024", "2024-25"),
+        ("2024/12", "2024-25"),
+        ("01/2025", "2024-25"),
+        ("2025/01", "2024-25"),
+        ("02/2025", "2024-25"),
+        ("2025/02", "2024-25"),
+        ("03/2025", "2024-25"),
+        ("2025/03", "2024-25"),
+        ("Mar 2025", "2024-25"),
+        ("Feb-25", "2024-25"),
+        ("04/2025", "2025-26"),
+        ("2025/04", "2025-26"),
+        ("Apr 2025", "2025-26"),
+        ("12/2025", "2025-26"),
+        ("2025/12", "2025-26"),
+        ("01/2026", "2025-26"),
+        ("2026/01", "2025-26"),
+        ("2026-01", "2025-26"),
+        ("02/2026", "2025-26"),
+        ("2026/02", "2025-26"),
+        ("03/2026", "2025-26"),
+        ("2026/03", "2025-26"),
+        ("Jan-26", "2025-26"),
+        ("04/2026", "2026-27"),
+        ("2026/04", "2026-27"),
+        ("Sep 2026", "2026-27"),
+        ("2026/11", "2026-27"),
+        ("01/2027", "2026-27"),
+        ("02/2027", "2026-27"),
+        ("03/2027", "2026-27"),
+        ("04/2027", "2027-28"),
+    ]
+    for raw_mo, expected_fy in expected_pairs:
+        assert derive_financial_year(raw_mo) == expected_fy, f"{raw_mo} mapped wrong"
+
+    # 2. _ensure_official_register_columns corrects stale/mis-mapped FY values
+    df_stale = pd.DataFrame([
+        {"bill_number": "B-JAN25", "consumer_account_no": "411001070208", "bill_month": "2025/01", "financial_year": "2025-26"},
+        {"bill_number": "B-MAR25", "consumer_account_no": "411001070208", "bill_month": "2025/03", "financial_year": "2025-26"},
+        {"bill_number": "B-JAN26", "consumer_account_no": "411001070208", "bill_month": "2026/01", "financial_year": "2026-27"},
+        {"bill_number": "B-FEB26", "consumer_account_no": "411001070208", "bill_month": "02/2026", "financial_year": "2026-27"},
+        {"bill_number": "B-MAR26", "consumer_account_no": "411001070208", "bill_month": "2026/03", "financial_year": "2026-27"},
+        {"bill_number": "B-APR26", "consumer_account_no": "411001070208", "bill_month": "2026/04", "financial_year": "2026-27"},
+    ])
+    cleaned = _ensure_official_register_columns(df_stale)
+    fy_by_bill = dict(zip(cleaned["bill_number"], cleaned["financial_year"]))
+    assert fy_by_bill == {
+        "B-JAN25": "2024-25",
+        "B-MAR25": "2024-25",
+        "B-JAN26": "2025-26",
+        "B-FEB26": "2025-26",
+        "B-MAR26": "2025-26",
+        "B-APR26": "2026-27",
+    }
+
+    # 3. Budget API auto-derives Indian FY when financial_year is omitted
+    sb_bud = MagicMock()
+    sb_bud.table.return_value.upsert.return_value.execute.side_effect = (
+        lambda *args, **kwargs: MagicMock(data=[])
+    )
+    client = TestClient(app)
+    with patch("backend.routers.bill_analytics.get_supabase_client", return_value=sb_bud), \
+         patch("backend.routers.bill_analytics.invalidate_db_caches"), \
+         patch("backend.routers.bill_analytics.log_audit_event"):
+        r_feb26 = client.post(
+            "/api/bills/budgets",
+            json={"bill_month": "02/2026", "toll_plaza_id": "TP01", "bill_type": "ALL", "budget_amount": 250000.0},
+        )
+        assert r_feb26.status_code == 200
+        assert r_feb26.json()["budget"]["financial_year"] == "2025-26"
+
+        r_mar25 = client.post(
+            "/api/bills/budgets",
+            json={"bill_month": "03/2025", "toll_plaza_id": "TP02", "bill_type": "ALL", "budget_amount": 220000.0},
+        )
+        assert r_mar25.status_code == 200
+        assert r_mar25.json()["budget"]["financial_year"] == "2024-25"
+
+

@@ -133,7 +133,7 @@ def render():
 
         # Financial Year
 
-        all_fys = ["ALL", "2026-27", "2025-26"]
+        all_fys = ["ALL", "2026-27", "2025-26", "2024-25"]
 
         if "financial_year" in raw_kpi_df.columns:
 
