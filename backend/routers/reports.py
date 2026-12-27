@@ -577,6 +577,7 @@ def get_consumer_60_audit(
     toll_plaza: str | None = "ALL",
     bill_type: str | None = "ALL",
     include_partial: str | bool | None = False,
+    search: str | None = "",
 ):
     """Return audit report strictly scoped to the 60 authorized consumers plus out-of-60 DB cleanup queue."""
     mo, pl, bt, inc = _normalize_audit_query(bill_month, toll_plaza, bill_type, include_partial)
@@ -585,6 +586,7 @@ def get_consumer_60_audit(
         toll_plaza=pl,
         bill_type=bt,
         include_partial=inc,
+        search=(search or "").strip(),
     )
     for key in (
         "monthly_summary",
@@ -738,161 +740,199 @@ def download_consumer_60_audit_excel(
     toll_plaza: str | None = "ALL",
     bill_type: str | None = "ALL",
     include_partial: str | bool | None = False,
+    search: str | None = "",
+    section: str | None = "all",
 ):
-    """Download multi-sheet Excel audit workbook covering all 60 authorized consumers and non-60 blocks."""
+    """Download styled audit Excel (.xlsx) across all 60 authorized consumers or a specific sub-module."""
     mo, pl, bt, inc = _normalize_audit_query(bill_month, toll_plaza, bill_type, include_partial)
+    q = (search or "").strip()
+    sec = (section or "all").strip().lower()
     audit = compute_consumer_60_audit_report(
         bill_month=mo,
         toll_plaza=pl,
         bill_type=bt,
         include_partial=inc,
+        search=q,
     )
     wb = openpyxl.Workbook()
-    # Remove default empty sheet cleanly after building audit sheets
     default_ws = wb.active
 
-    scope_note = f"Scope: {audit['filtered_master_total']}/{audit['master_total']} Consumers | Month: {audit['selected_month']} | Matrix Month: {audit['matrix_month'] or 'N/A'}"
+    month_label = f"ALL ({len(audit.get('available_months') or [])} months)" if mo == "ALL" else mo
+    search_tag = f" | Search: '{q}'" if q else ""
+    scope_note = f"Scope: {audit['filtered_master_total']}/{audit['master_total']} Consumers | Month: {month_label}{search_tag}"
 
-    _write_audit_sheet(
-        wb,
-        "1_Month_Summary_60",
-        "Month-Wise 60 Consumer Summary (Billed, Paid, Unpaid & Pending)",
-        [
-            ("bill_month", "Bill Month"),
-            ("target_consumers", "Target 60 Scope"),
-            ("billed_total_consumers", "Billed Count"),
-            ("billed_and_paid_count", "Billed & Paid Count"),
-            ("billed_payment_pending_count", "Billed · Pay Pending Count"),
-            ("billed_partial_count", "Partial Paid Count"),
-            ("bill_generation_pending_count", "Bill Gen Pending Count"),
-            ("extra_non_master_bills_count", "Non-60 Excluded Bills"),
-            ("total_billed_amount", "Total Billed (₹)"),
-            ("total_paid_amount", "Total Paid (₹)"),
-            ("total_outstanding_amount", "Outstanding (₹)"),
-            ("generation_pct", "Generation %"),
-            ("clearance_pct", "Clearance %"),
-        ],
-        audit.get("monthly_summary") or [],
-        money_keys={"total_billed_amount", "total_paid_amount", "total_outstanding_amount"},
-        count_keys={"billed_total_consumers", "billed_and_paid_count", "billed_payment_pending_count", "billed_partial_count", "bill_generation_pending_count", "extra_non_master_bills_count"},
-        banner_note=scope_note,
-    )
+    include_all = sec in ("", "all")
 
-    _write_audit_sheet(
-        wb,
-        "2_Billed_Pay_Pending",
-        "1. Billed Done · Payment NOT Done (Consumer-Wise)",
-        [
-            ("consumer_account_no", "Consumer A/C No."),
-            ("bill_month", "Bill Month"),
-            ("bill_number", "Bill Number"),
-            ("toll_plaza_id", "Toll Plaza"),
-            ("bill_type", "Type (HT/LT)"),
-            ("consumer_scope", "Scope"),
-            ("asset_code", "Asset Code"),
-            ("location", "Location"),
-            ("bill_issue_date", "Issue Date"),
-            ("due_date", "Due Date"),
-            ("total_amount_payable", "Billed Amount (₹)"),
-            ("amount_paid", "Paid Amount (₹)"),
-            ("outstanding_balance", "Outstanding Balance (₹)"),
-            ("payment_status", "Status"),
-        ],
-        audit.get("billed_payment_not_done") or [],
-        money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
-        banner_note=scope_note,
-    )
+    if include_all or sec in ("month-summary", "summary"):
+        _write_audit_sheet(
+            wb,
+            "1_Month_Summary_60",
+            "Month-Wise 60 Consumer Summary (Billed, Paid, Unpaid & Pending)",
+            [
+                ("bill_month", "Bill Month"),
+                ("target_consumers", "Target 60 Scope"),
+                ("billed_total_consumers", "Billed Count"),
+                ("billed_and_paid_count", "Billed & Paid Count"),
+                ("billed_payment_pending_count", "Billed · Pay Pending Count"),
+                ("billed_partial_count", "Partial Paid Count"),
+                ("bill_generation_pending_count", "Bill Gen Pending Count"),
+                ("extra_non_master_bills_count", "Non-60 Excluded Bills"),
+                ("total_billed_amount", "Total Billed (₹)"),
+                ("total_paid_amount", "Total Paid (₹)"),
+                ("total_outstanding_amount", "Outstanding (₹)"),
+                ("generation_pct", "Generation %"),
+                ("clearance_pct", "Clearance %"),
+            ],
+            audit.get("monthly_summary") or [],
+            money_keys={"total_billed_amount", "total_paid_amount", "total_outstanding_amount"},
+            count_keys={"billed_total_consumers", "billed_and_paid_count", "billed_payment_pending_count", "billed_partial_count", "bill_generation_pending_count", "extra_non_master_bills_count"},
+            banner_note=scope_note,
+        )
 
-    _write_audit_sheet(
-        wb,
-        "3_Bill_Gen_Pending",
-        f"2. Bill Generation Pending ({audit['matrix_month'] or 'Latest Cycle'})",
-        [
-            ("consumer_account_no", "Consumer A/C No."),
-            ("bill_month", "Audit Month"),
-            ("toll_plaza_id", "Toll Plaza"),
-            ("bill_type", "Type (HT/LT)"),
-            ("consumer_scope", "Scope"),
-            ("asset_code", "Asset Code"),
-            ("location", "Location"),
-            ("division_name", "Division"),
-            ("sanctioned_load_kw", "Sanctioned Load (kW)"),
-            ("audit_status", "Audit Status"),
-        ],
-        audit.get("bill_generation_pending") or [],
-        banner_note=scope_note,
-    )
+    if include_all or sec in ("billed-unpaid", "pay-pending", "unpaid"):
+        _write_audit_sheet(
+            wb,
+            "2_Billed_Pay_Pending",
+            "1. Billed Done · Payment NOT Done (Consumer-Wise)",
+            [
+                ("consumer_account_no", "Consumer A/C No."),
+                ("bill_month", "Bill Month"),
+                ("bill_number", "Bill Number"),
+                ("toll_plaza_id", "Toll Plaza"),
+                ("bill_type", "Type (HT/LT)"),
+                ("consumer_scope", "Scope"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("bill_issue_date", "Issue Date"),
+                ("due_date", "Due Date"),
+                ("total_amount_payable", "Billed Amount (₹)"),
+                ("amount_paid", "Paid Amount (₹)"),
+                ("outstanding_balance", "Outstanding Balance (₹)"),
+                ("payment_status", "Status"),
+            ],
+            audit.get("billed_payment_not_done") or [],
+            money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
+            banner_note=scope_note,
+        )
 
-    _write_audit_sheet(
-        wb,
-        "4_Billed_And_Paid",
-        f"3. Billed & Payment Done (Count: {len(audit.get('billed_and_paid') or [])})",
-        [
-            ("consumer_account_no", "Consumer A/C No."),
-            ("bill_month", "Bill Month"),
-            ("bill_number", "Bill Number"),
-            ("receipt_no", "Receipt No."),
-            ("toll_plaza_id", "Toll Plaza"),
-            ("bill_type", "Type (HT/LT)"),
-            ("consumer_scope", "Scope"),
-            ("asset_code", "Asset Code"),
-            ("location", "Location"),
-            ("collections_date", "Collection Date"),
-            ("payment_type", "Payment Mode"),
-            ("total_amount_payable", "Billed Amount (₹)"),
-            ("amount_paid", "Paid Amount (₹)"),
-            ("outstanding_balance", "Balance (₹)"),
-            ("payment_status", "Status"),
-        ],
-        audit.get("billed_and_paid") or [],
-        money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
-        banner_note=scope_note,
-    )
+    if include_all or sec in ("gen-pending", "bill-gen-pending", "pending-gen"):
+        _write_audit_sheet(
+            wb,
+            "3_Bill_Gen_Pending",
+            f"2. Bill Generation Pending ({month_label})",
+            [
+                ("consumer_account_no", "Consumer A/C No."),
+                ("bill_month", "Pending Month"),
+                ("toll_plaza_id", "Toll Plaza"),
+                ("bill_type", "Type (HT/LT)"),
+                ("consumer_scope", "Scope"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("division_name", "Division"),
+                ("sanctioned_load_kw", "Sanctioned Load (kW)"),
+                ("pending_months_count", "Consumer Pending Months"),
+                ("audit_status", "Audit Status"),
+            ],
+            audit.get("bill_generation_pending") or [],
+            banner_note=scope_note,
+        )
 
-    _write_audit_sheet(
-        wb,
-        "5_All_60_Matrix",
-        f"Full {audit['filtered_master_total']}-Consumer Matrix ({audit['matrix_month'] or 'Latest Cycle'})",
-        [
-            ("consumer_account_no", "Consumer A/C No."),
-            ("bill_month", "Audit Month"),
-            ("toll_plaza_id", "Toll Plaza"),
-            ("bill_type", "Type (HT/LT)"),
-            ("consumer_scope", "Scope"),
-            ("asset_code", "Asset Code"),
-            ("location", "Location"),
-            ("bill_number", "Bill Number"),
-            ("receipt_no", "Receipt No."),
-            ("total_amount_payable", "Billed (₹)"),
-            ("amount_paid", "Paid (₹)"),
-            ("outstanding_balance", "Outstanding (₹)"),
-            ("audit_status", "Audit Status"),
-        ],
-        audit.get("consumer_60_matrix") or [],
-        money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
-        banner_note=scope_note,
-    )
+    if include_all or sec in ("billed-paid", "paid"):
+        _write_audit_sheet(
+            wb,
+            "4_Billed_And_Paid",
+            f"3. Billed & Payment Done (Count: {len(audit.get('billed_and_paid') or [])})",
+            [
+                ("consumer_account_no", "Consumer A/C No."),
+                ("bill_month", "Bill Month"),
+                ("bill_number", "Bill Number"),
+                ("receipt_no", "Receipt No."),
+                ("toll_plaza_id", "Toll Plaza"),
+                ("bill_type", "Type (HT/LT)"),
+                ("consumer_scope", "Scope"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("collections_date", "Collection Date"),
+                ("payment_type", "Payment Mode"),
+                ("total_amount_payable", "Billed Amount (₹)"),
+                ("amount_paid", "Paid Amount (₹)"),
+                ("outstanding_balance", "Balance (₹)"),
+                ("payment_status", "Status"),
+            ],
+            audit.get("billed_and_paid") or [],
+            money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
+            banner_note=scope_note,
+        )
 
-    _write_audit_sheet(
-        wb,
-        "6_Non_60_Blocked_DB",
-        "4. Out-of-60 Consumer Records Detected in Database (Admin Cleanup)",
-        [
-            ("source_table", "Database Table"),
-            ("key_column", "Key Column"),
-            ("record_key", "Record Key"),
-            ("document_no", "Bill / Receipt No."),
-            ("consumer_account_no", "Consumer A/C No."),
-            ("bill_month", "Bill Month"),
-            ("amount", "Amount (₹)"),
-            ("source_filename", "Source File"),
-            ("created_at", "Created At"),
-            ("reason", "Block Reason"),
-        ],
-        audit.get("non_master_records") or [],
-        money_keys={"amount"},
-        banner_note="Non-60 rows are excluded from 60-consumer counts & blocked on new uploads/CRUD",
-    )
+    if include_all or sec in ("matrix-60", "matrix"):
+        matrix_cols = (
+            [
+                ("consumer_account_no", "Consumer A/C No."),
+                ("bill_month", "Scope Period"),
+                ("toll_plaza_id", "Toll Plaza"),
+                ("bill_type", "Type (HT/LT)"),
+                ("consumer_scope", "Scope"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("months_billed_count", "Months Billed"),
+                ("months_paid_count", "Paid Count"),
+                ("months_unpaid_count", "Pay Pending Count"),
+                ("months_partial_count", "Partial Count"),
+                ("months_gen_pending_count", "Gen Pending Count"),
+                ("total_amount_payable", "Total Billed (₹)"),
+                ("amount_paid", "Total Paid (₹)"),
+                ("outstanding_balance", "Outstanding (₹)"),
+                ("audit_status", "Audit Status"),
+            ]
+            if mo == "ALL"
+            else [
+                ("consumer_account_no", "Consumer A/C No."),
+                ("bill_month", "Audit Month"),
+                ("toll_plaza_id", "Toll Plaza"),
+                ("bill_type", "Type (HT/LT)"),
+                ("consumer_scope", "Scope"),
+                ("asset_code", "Asset Code"),
+                ("location", "Location"),
+                ("bill_number", "Bill Number"),
+                ("receipt_no", "Receipt No."),
+                ("total_amount_payable", "Billed (₹)"),
+                ("amount_paid", "Paid (₹)"),
+                ("outstanding_balance", "Outstanding (₹)"),
+                ("audit_status", "Audit Status"),
+            ]
+        )
+        _write_audit_sheet(
+            wb,
+            "5_All_60_Matrix",
+            f"Full {audit['filtered_master_total']}-Consumer Matrix ({month_label})",
+            matrix_cols,
+            audit.get("consumer_60_matrix") or [],
+            money_keys={"total_amount_payable", "amount_paid", "outstanding_balance"},
+            count_keys={"months_billed_count", "months_paid_count", "months_unpaid_count", "months_partial_count", "months_gen_pending_count"} if mo == "ALL" else set(),
+            banner_note=scope_note,
+        )
+
+    if include_all or sec in ("non-master", "non-master-cleanup", "cleanup"):
+        _write_audit_sheet(
+            wb,
+            "6_Non_60_Blocked_DB",
+            "4. Out-of-60 Consumer Records Detected in Database (Admin Cleanup)",
+            [
+                ("source_table", "Database Table"),
+                ("key_column", "Key Column"),
+                ("record_key", "Record Key"),
+                ("document_no", "Bill / Receipt No."),
+                ("consumer_account_no", "Consumer A/C No."),
+                ("bill_month", "Bill Month"),
+                ("amount", "Amount (₹)"),
+                ("source_filename", "Source File"),
+                ("created_at", "Created At"),
+                ("reason", "Block Reason"),
+            ],
+            audit.get("non_master_records") or [],
+            money_keys={"amount"},
+            banner_note="Non-60 rows are excluded from 60-consumer counts & blocked on new uploads/CRUD",
+        )
 
     if default_ws is not None and len(wb.sheetnames) > 1:
         wb.remove(default_ws)
@@ -901,7 +941,9 @@ def download_consumer_60_audit_excel(
     wb.save(out)
     out.seek(0)
     safe_mo = _safe_filename(mo, "ALL")
-    headers = {"Content-Disposition": f'attachment; filename="SRTPL_60_Consumer_Audit_{safe_mo}.xlsx"'}
+    safe_sec = _safe_filename(sec, "ALL")
+    fname = f"SRTPL_60_Consumer_Audit_{safe_mo}.xlsx" if include_all else f"SRTPL_60_Audit_{safe_sec}_{safe_mo}.xlsx"
+    headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
     return Response(
         content=out.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

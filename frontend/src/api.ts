@@ -587,12 +587,14 @@ export const api = {
     toll_plaza?: string;
     bill_type?: string;
     include_partial?: boolean;
+    search?: string;
   }): Promise<Consumer60AuditResponse> => {
     const url = buildUrl('/reports/consumer-60-audit', {
       bill_month: filters?.bill_month || 'ALL',
       toll_plaza: filters?.toll_plaza || 'ALL',
       bill_type: filters?.bill_type || 'ALL',
       include_partial: Boolean(filters?.include_partial),
+      search: filters?.search?.trim() || undefined,
     });
     return fetchGetJson(url);
   },
@@ -600,13 +602,17 @@ export const api = {
     billMonth = 'ALL',
     tollPlaza = 'ALL',
     billType = 'ALL',
-    includePartial = false
+    includePartial = false,
+    search = '',
+    section: 'all' | 'month-summary' | 'billed-unpaid' | 'gen-pending' | 'billed-paid' | 'matrix-60' | 'non-master' = 'all'
   ) =>
     buildUrl('/reports/consumer-60-audit-excel', {
-      bill_month: billMonth,
-      toll_plaza: tollPlaza,
-      bill_type: billType,
-      include_partial: includePartial,
+      bill_month: billMonth || 'ALL',
+      toll_plaza: tollPlaza || 'ALL',
+      bill_type: billType || 'ALL',
+      include_partial: Boolean(includePartial),
+      search: search.trim() || undefined,
+      section,
     }),
   deleteNonMasterRecord: async (
     payload: NonMasterDeleteItem & { reason?: string; actor?: string }

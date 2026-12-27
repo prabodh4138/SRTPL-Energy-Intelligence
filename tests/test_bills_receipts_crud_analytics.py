@@ -755,6 +755,36 @@ def test_consumer_60_audit_report_criteria_and_excel_mocked():
         assert "999000000999" not in s2_vals
         assert ht_ac in s4_vals
         assert "999000000999" in s6_vals
+        assert len(body["monthly_summary"]) == 1
+
+        # All-Months mode aggregates Bill Generation Pending across EVERY month (58 in 10/2026 + 59 in 09/2026 = 117)
+        r_all = client.get("/api/reports/consumer-60-audit?bill_month=ALL")
+        assert r_all.status_code == 200
+        body_all = r_all.json()
+        assert len(body_all["monthly_summary"]) == 2
+        assert body_all["kpis"]["bill_generation_pending_count"] == 117
+        assert body_all["kpis"]["billed_payment_not_done_count"] == 2
+        assert body_all["kpis"]["billed_and_paid_count"] == 1
+        assert len(body_all["bill_generation_pending"]) == 117
+        assert sum(r["months_gen_pending_count"] for r in body_all["consumer_60_matrix"]) == 117
+
+        # Search + section-specific Excel download filter dynamically across all sub-modules
+        r_search = client.get(f"/api/reports/consumer-60-audit?bill_month=ALL&search={lt_unpaid_10}")
+        assert r_search.status_code == 200
+        s_body = r_search.json()
+        assert [r["consumer_account_no"] for r in s_body["billed_payment_not_done"]] == [lt_unpaid_10]
+        assert [r["bill_month"] for r in s_body["bill_generation_pending"]] == ["09/2026"]
+
+        r_sec_xlsx = client.get(f"/api/reports/consumer-60-audit-excel?bill_month=ALL&section=gen-pending&search={lt_unpaid_10}")
+        assert r_sec_xlsx.status_code == 200
+        wb_sec = openpyxl.load_workbook(io.BytesIO(r_sec_xlsx.content))
+        assert wb_sec.sheetnames == ["3_Bill_Gen_Pending"]
+        sec_rows = [
+            [c.value for c in row]
+            for row in wb_sec["3_Bill_Gen_Pending"].iter_rows(min_row=3, max_row=wb_sec["3_Bill_Gen_Pending"].max_row)
+            if row[0].value and str(row[0].value) != lt_unpaid_10 and not str(row[0].value).startswith("TOTAL")
+        ]
+        assert sec_rows == []
 
 
 def test_non_60_consumer_blocked_on_upload_review_and_crud():

@@ -4,6 +4,7 @@ import {
   Ban,
   CheckCircle2,
   Clock,
+  Download,
   FileSpreadsheet,
   Filter,
   RefreshCw,
@@ -89,16 +90,56 @@ export const Consumer60AuditView: React.FC = () => {
           item.document_no,
           item.bill_month,
           item.toll_plaza_id,
+          item.bill_type,
           item.location,
           item.asset_code,
           item.source_filename,
           item.source_table,
+          item.audit_status,
+          item.payment_status,
         ]
           .filter(Boolean)
           .some((field) => String(field).toLowerCase().includes(queryLower))
       );
     },
     [queryLower]
+  );
+
+  const filteredMonthlySummary = useMemo(
+    () =>
+      (data?.monthly_summary || []).filter(
+        (m) => billMonth === 'ALL' || m.bill_month === billMonth
+      ),
+    [data?.monthly_summary, billMonth]
+  );
+
+  const monthlyTotals = useMemo(
+    () =>
+      filteredMonthlySummary.reduce(
+        (acc, m) => ({
+          billed: acc.billed + m.billed_total_consumers,
+          paid: acc.paid + m.billed_and_paid_count,
+          unpaid: acc.unpaid + m.billed_payment_pending_count,
+          partial: acc.partial + m.billed_partial_count,
+          genPending: acc.genPending + m.bill_generation_pending_count,
+          nonMaster: acc.nonMaster + m.extra_non_master_bills_count,
+          billedAmt: acc.billedAmt + m.total_billed_amount,
+          paidAmt: acc.paidAmt + m.total_paid_amount,
+          pendingAmt: acc.pendingAmt + m.total_outstanding_amount,
+        }),
+        {
+          billed: 0,
+          paid: 0,
+          unpaid: 0,
+          partial: 0,
+          genPending: 0,
+          nonMaster: 0,
+          billedAmt: 0,
+          paidAmt: 0,
+          pendingAmt: 0,
+        }
+      ),
+    [filteredMonthlySummary]
   );
 
   const filteredUnpaid = useMemo(
@@ -120,6 +161,19 @@ export const Consumer60AuditView: React.FC = () => {
   const filteredNonMaster = useMemo(
     () => filterBySearch(data?.non_master_records || []),
     [data?.non_master_records, filterBySearch]
+  );
+
+  const displayedPendingAmount = useMemo(
+    () =>
+      filteredUnpaid.reduce(
+        (sum, row) => sum + Number(row.outstanding_balance ?? (row.total_amount_payable - row.amount_paid)),
+        0
+      ),
+    [filteredUnpaid]
+  );
+  const displayedPaidAmount = useMemo(
+    () => filteredPaid.reduce((sum, row) => sum + Number(row.amount_paid || 0), 0),
+    [filteredPaid]
   );
 
   const toggleSelectRow = (row: NonMasterRecordItem) => {
@@ -191,12 +245,21 @@ export const Consumer60AuditView: React.FC = () => {
   };
 
   const kpis = data?.kpis;
-  const excelHref = api.downloadConsumer60AuditExcelUrl(
-    billMonth,
-    tollPlaza,
-    billType,
-    includePartial
-  );
+  const activeMonthsCount = kpis?.active_months_count ?? data?.available_months?.length ?? 0;
+  const excelUrlFor = (
+    section: 'all' | 'month-summary' | 'billed-unpaid' | 'gen-pending' | 'billed-paid' | 'matrix-60' | 'non-master'
+  ) =>
+    api.downloadConsumer60AuditExcelUrl(
+      billMonth,
+      tollPlaza,
+      billType,
+      includePartial,
+      searchQuery,
+      section
+    );
+
+  const hasActiveFilters =
+    billMonth !== 'ALL' || tollPlaza !== 'ALL' || billType !== 'ALL' || includePartial || queryLower !== '';
 
   return (
     <div className="p-4 sm:p-6 space-y-6 max-w-7xl mx-auto">
@@ -214,9 +277,12 @@ export const Consumer60AuditView: React.FC = () => {
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                 {data ? `${kpis?.filtered_master_total ?? 0} / ${kpis?.master_total ?? 60} Master Scope` : '60 Consumer Scope'}
               </span>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-sky-500/10 text-sky-300 border border-sky-500/30">
+                {billMonth === 'ALL' ? `All ${activeMonthsCount} Months` : `Month: ${billMonth}`}
+              </span>
             </div>
             <p className="text-xs sm:text-sm text-slate-400 mt-1">
-              Strict 60-consumer ledger: track Billed-Unpaid, Bill Generation Pending, Billed &amp; Paid counts, block non-60 uploads/CRUD, and purge rogue DB entries.
+              Strict 60-consumer ledger: all sub-modules &amp; Excel exports synchronize dynamically across All Months or any selected cycle.
             </p>
           </div>
         </div>
@@ -233,7 +299,7 @@ export const Consumer60AuditView: React.FC = () => {
           </button>
 
           <a
-            href={excelHref}
+            href={excelUrlFor('all')}
             download
             className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-lg shadow-emerald-500/20 transition"
           >
@@ -307,6 +373,22 @@ export const Consumer60AuditView: React.FC = () => {
             className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
           />
         </div>
+
+        {hasActiveFilters && (
+          <button
+            type="button"
+            onClick={() => {
+              setBillMonth('ALL');
+              setTollPlaza('ALL');
+              setBillType('ALL');
+              setIncludePartial(false);
+              setSearchQuery('');
+            }}
+            className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
+          >
+            Reset All
+          </button>
+        )}
       </div>
 
       {/* Feedback & Error Alerts */}
@@ -360,10 +442,15 @@ export const Consumer60AuditView: React.FC = () => {
             <Clock className="w-4 h-4 text-amber-400" />
           </div>
           <div className="text-2xl font-extrabold text-amber-300 mt-1">
-            {kpis?.billed_payment_not_done_count ?? 0}
+            {filteredUnpaid.length}
+            {billMonth === 'ALL' && (data?.latest_month || data?.matrix_month) && (
+              <span className="text-xs font-normal text-slate-400 ml-1.5">
+                ({data?.latest_month || data?.matrix_month}: {kpis?.active_month_unpaid_count ?? 0})
+              </span>
+            )}
           </div>
           <p className="text-[11px] text-amber-200/80 mt-1 font-mono">
-            Pending: {formatInr(kpis?.total_pending_amount)}
+            Pending: {formatInr(displayedPendingAmount)}
           </p>
         </button>
 
@@ -374,17 +461,23 @@ export const Consumer60AuditView: React.FC = () => {
         >
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-400">
-              2. Bill Gen Pending ({data?.matrix_month || 'Latest'})
+              2. Bill Gen Pending ({billMonth === 'ALL' ? `All ${activeMonthsCount} Mo` : billMonth})
             </span>
             <AlertTriangle className="w-4 h-4 text-sky-400" />
           </div>
           <div className="text-2xl font-extrabold text-sky-300 mt-1">
-            {kpis?.bill_generation_pending_count ?? 0}
-            <span className="text-xs font-normal text-slate-500">
-              {' '}/ {kpis?.filtered_master_total ?? 60}
-            </span>
+            {filteredGenPending.length}
+            {billMonth !== 'ALL' && (
+              <span className="text-xs font-normal text-slate-500">
+                {' '}/ {kpis?.filtered_master_total ?? 60}
+              </span>
+            )}
           </div>
-          <p className="text-[11px] text-slate-400 mt-1">No bill generated for cycle</p>
+          <p className="text-[11px] text-slate-400 mt-1">
+            {billMonth === 'ALL'
+              ? `Across ${activeMonthsCount} mo · Latest (${data?.latest_month || '—'}): ${kpis?.active_month_gen_pending_count ?? 0}`
+              : `No bill generated for ${billMonth}`}
+          </p>
         </button>
 
         <button
@@ -399,15 +492,15 @@ export const Consumer60AuditView: React.FC = () => {
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-2xl font-extrabold text-emerald-300 mt-1">
-            {kpis?.billed_and_paid_count ?? 0}
-            {billMonth === 'ALL' && data?.matrix_month && (
+            {filteredPaid.length}
+            {billMonth === 'ALL' && (data?.latest_month || data?.matrix_month) && (
               <span className="text-xs font-normal text-slate-400 ml-1.5">
-                ({data.matrix_month}: {kpis?.active_month_paid_count ?? 0})
+                ({data?.latest_month || data?.matrix_month}: {kpis?.active_month_paid_count ?? 0})
               </span>
             )}
           </div>
           <p className="text-[11px] text-emerald-200/80 mt-1 font-mono">
-            Paid: {formatInr(kpis?.total_paid_amount)}
+            Paid: {formatInr(displayedPaidAmount)}
           </p>
         </button>
 
@@ -415,7 +508,7 @@ export const Consumer60AuditView: React.FC = () => {
           type="button"
           onClick={() => setActiveTab('non-master-cleanup')}
           className={`text-left p-4 rounded-2xl border transition ${
-            (kpis?.non_master_count ?? 0) > 0
+            filteredNonMaster.length > 0
               ? 'bg-rose-950/30 border-rose-500/50 hover:border-rose-400'
               : 'bg-slate-900 border-slate-800 hover:border-slate-700'
           }`}
@@ -427,10 +520,10 @@ export const Consumer60AuditView: React.FC = () => {
             <Ban className="w-4 h-4 text-rose-400" />
           </div>
           <div className="text-2xl font-extrabold text-rose-300 mt-1">
-            {kpis?.non_master_count ?? 0}
+            {filteredNonMaster.length}
           </div>
           <p className="text-[11px] text-rose-200/80 mt-1">
-            {(kpis?.non_master_count ?? 0) > 0
+            {filteredNonMaster.length > 0
               ? 'Click to review & delete rogue DB rows'
               : 'Clean DB · 0 rogue rows'}
           </p>
@@ -438,15 +531,38 @@ export const Consumer60AuditView: React.FC = () => {
       </div>
 
       {/* Month-Wise Numbers Summary Bar */}
-      {(data?.monthly_summary || []).length > 0 && (
+      {filteredMonthlySummary.length > 0 && (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
-          <div className="px-5 py-3 border-b border-slate-800 flex items-center justify-between">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-              Bill Month-Wise Numbers across {kpis?.filtered_master_total ?? 60} Authorized Consumers
-            </h2>
-            <span className="text-[11px] text-slate-500">
-              Out-of-60 rows excluded automatically from counts
-            </span>
+          <div className="px-5 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                {billMonth === 'ALL'
+                  ? `Bill Month-Wise Numbers across ${kpis?.filtered_master_total ?? 60} Consumers (${filteredMonthlySummary.length} Months)`
+                  : `Selected Month Breakdown (${billMonth})`}
+              </h2>
+              {billMonth !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setBillMonth('ALL')}
+                  className="px-2.5 py-0.5 rounded-lg text-[11px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 transition"
+                >
+                  Show All Months
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-3">
+              <span className="text-[11px] text-slate-500 hidden sm:inline">
+                Click any month row to filter all sub-modules
+              </span>
+              <a
+                href={excelUrlFor('month-summary')}
+                download
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition"
+              >
+                <Download className="w-3 h-3" />
+                Excel
+              </a>
+            </div>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
@@ -467,10 +583,10 @@ export const Consumer60AuditView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70 font-mono">
-                {(data?.monthly_summary || []).map((m) => (
+                {filteredMonthlySummary.map((m) => (
                   <tr
                     key={m.bill_month}
-                    onClick={() => setBillMonth(m.bill_month)}
+                    onClick={() => setBillMonth(billMonth === m.bill_month ? 'ALL' : m.bill_month)}
                     className={`cursor-pointer hover:bg-slate-800/40 transition ${
                       billMonth === m.bill_month ? 'bg-emerald-950/25' : ''
                     }`}
@@ -510,6 +626,38 @@ export const Consumer60AuditView: React.FC = () => {
                   </tr>
                 ))}
               </tbody>
+              {filteredMonthlySummary.length > 1 && (
+                <tfoot className="bg-slate-950/90 border-t-2 border-slate-700 font-mono text-xs font-bold">
+                  <tr>
+                    <td className="px-4 py-2.5 text-slate-100">
+                      TOTAL ({filteredMonthlySummary.length} mo)
+                    </td>
+                    <td className="px-4 py-2.5 text-right text-slate-400">
+                      {filteredMonthlySummary.length * (kpis?.filtered_master_total ?? 60)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right text-slate-100">{monthlyTotals.billed}</td>
+                    <td className="px-4 py-2.5 text-right text-emerald-400">{monthlyTotals.paid}</td>
+                    <td className="px-4 py-2.5 text-right text-amber-400">{monthlyTotals.unpaid}</td>
+                    <td className="px-4 py-2.5 text-right text-slate-300">{monthlyTotals.partial}</td>
+                    <td className="px-4 py-2.5 text-right text-sky-400">{monthlyTotals.genPending}</td>
+                    <td className="px-4 py-2.5 text-right text-rose-400">{monthlyTotals.nonMaster}</td>
+                    <td className="px-4 py-2.5 text-right text-slate-100">
+                      {formatInr(monthlyTotals.billedAmt)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right text-emerald-300">
+                      {formatInr(monthlyTotals.paidAmt)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right text-amber-300">
+                      {formatInr(monthlyTotals.pendingAmt)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right text-slate-200">
+                      {monthlyTotals.billed > 0
+                        ? `${((monthlyTotals.paid / monthlyTotals.billed) * 100).toFixed(1)}%`
+                        : '0.0%'}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
         </div>
@@ -537,7 +685,7 @@ export const Consumer60AuditView: React.FC = () => {
           {
             id: 'non-master-cleanup' as AuditTab,
             label: `4. Out-of-60 Blocked & DB Cleanup (${filteredNonMaster.length})`,
-            danger: (kpis?.non_master_count ?? 0) > 0,
+            danger: filteredNonMaster.length > 0,
           },
         ].map((tab) => (
           <button
@@ -573,12 +721,22 @@ export const Consumer60AuditView: React.FC = () => {
                     Bill Month-Wise · Consumer-Wise Billed Done, Payment NOT Done
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Strict 60-consumer scope · Bills verified/posted without settlement
+                    Strict 60-consumer scope · {billMonth === 'ALL' ? `All ${activeMonthsCount} months` : `Cycle ${billMonth}`}
                   </p>
                 </div>
-                <span className="text-xs font-mono font-bold text-amber-300">
-                  {filteredUnpaid.length} records
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs font-mono font-bold text-amber-300">
+                    {filteredUnpaid.length} records · {formatInr(displayedPendingAmount)}
+                  </span>
+                  <a
+                    href={excelUrlFor('billed-unpaid')}
+                    download
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Pending (.xlsx)
+                  </a>
+                </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -661,45 +819,63 @@ export const Consumer60AuditView: React.FC = () => {
               <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-slate-100">
-                    Bill Generation Pending ({data?.matrix_month || 'Latest Cycle'})
+                    Bill Generation Pending ({billMonth === 'ALL' ? `All ${activeMonthsCount} Months` : billMonth})
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Authorized 60 consumers with NO official bill posted in cycle {data?.matrix_month || '—'}
+                    {billMonth === 'ALL'
+                      ? `All unbilled consumer-months across ${activeMonthsCount} billing cycles`
+                      : `Authorized consumers with NO official bill posted in cycle ${billMonth}`}
                   </p>
                 </div>
-                <span className="text-xs font-mono font-bold text-sky-300">
-                  {filteredGenPending.length} consumers pending
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs font-mono font-bold text-sky-300">
+                    {filteredGenPending.length} pending entries
+                  </span>
+                  <a
+                    href={excelUrlFor('gen-pending')}
+                    download
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Gen Pending (.xlsx)
+                  </a>
+                </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-950/60 text-[11px] uppercase text-slate-400 border-b border-slate-800">
                     <tr>
+                      <th className="px-4 py-3">Pending Month</th>
                       <th className="px-4 py-3">Consumer A/C No.</th>
-                      <th className="px-4 py-3">Audit Month</th>
                       <th className="px-4 py-3">Plaza</th>
                       <th className="px-4 py-3">Type / Scope</th>
                       <th className="px-4 py-3">Asset Code</th>
                       <th className="px-4 py-3">Location</th>
                       <th className="px-4 py-3">Division</th>
                       <th className="px-4 py-3 text-right">Sanctioned Load (kW)</th>
+                      <th className="px-4 py-3 text-right">Consumer Missing Mo</th>
                       <th className="px-4 py-3">Audit Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {filteredGenPending.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="px-4 py-8 text-center text-emerald-400">
-                          All consumers in this scope have generated bills for {data?.matrix_month || 'the cycle'}!
+                        <td colSpan={10} className="px-4 py-8 text-center text-emerald-400">
+                          All consumers in this scope have generated bills!
                         </td>
                       </tr>
                     ) : (
-                      filteredGenPending.map((row) => (
-                        <tr key={row.consumer_account_no} className="hover:bg-slate-800/40">
+                      filteredGenPending.map((row, idx) => (
+                        <tr
+                          key={`${row.bill_month}-${row.consumer_account_no}-${idx}`}
+                          className="hover:bg-slate-800/40"
+                        >
+                          <td className="px-4 py-2.5 font-mono font-bold text-slate-200">
+                            {row.bill_month}
+                          </td>
                           <td className="px-4 py-2.5 font-mono font-bold text-sky-400">
                             {row.consumer_account_no}
                           </td>
-                          <td className="px-4 py-2.5 font-mono text-slate-300">{row.bill_month}</td>
                           <td className="px-4 py-2.5 text-slate-200 font-semibold">
                             {row.toll_plaza_id}
                           </td>
@@ -711,6 +887,9 @@ export const Consumer60AuditView: React.FC = () => {
                           <td className="px-4 py-2.5 text-slate-400">{row.division_name}</td>
                           <td className="px-4 py-2.5 font-mono text-right text-slate-300">
                             {Number(row.sanctioned_load_kw || 0).toFixed(1)}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-right text-sky-300">
+                            {row.pending_months_count ?? 1} / {row.total_active_months ?? 1}
                           </td>
                           <td className="px-4 py-2.5">
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
@@ -735,13 +914,22 @@ export const Consumer60AuditView: React.FC = () => {
                     Billed &amp; Payment Done — Cleared Consumer Ledger
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Total cleared entries in filter: {filteredPaid.length} · Latest cycle ({data?.matrix_month || '—'}):{' '}
-                    {kpis?.active_month_paid_count ?? 0} of {kpis?.filtered_master_total ?? 60} consumers paid
+                    Cleared entries in active filter: {filteredPaid.length} · Total Paid: {formatInr(displayedPaidAmount)}
                   </p>
                 </div>
-                <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                  Count: {filteredPaid.length} Paid
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    Count: {filteredPaid.length} Paid
+                  </span>
+                  <a
+                    href={excelUrlFor('billed-paid')}
+                    download
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Paid (.xlsx)
+                  </a>
+                </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -813,15 +1001,26 @@ export const Consumer60AuditView: React.FC = () => {
               <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-slate-100">
-                    Full {kpis?.filtered_master_total ?? 60}-Consumer Status Matrix ({data?.matrix_month || 'Latest Cycle'})
+                    Full {kpis?.filtered_master_total ?? 60}-Consumer Matrix (
+                    {billMonth === 'ALL' ? `Rolled up across All ${activeMonthsCount} Months` : billMonth})
                   </h3>
                   <p className="text-xs text-slate-400">
-                    1-to-1 status of every authoritative consumer for audit verification
+                    1-to-1 status of every authoritative consumer across {billMonth === 'ALL' ? 'all cycles' : `cycle ${billMonth}`}
                   </p>
                 </div>
-                <span className="text-xs font-mono text-slate-300">
-                  {filteredMatrix.length} rows
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs font-mono text-slate-300">
+                    {filteredMatrix.length} rows
+                  </span>
+                  <a
+                    href={excelUrlFor('matrix-60')}
+                    download
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Matrix (.xlsx)
+                  </a>
+                </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -831,8 +1030,19 @@ export const Consumer60AuditView: React.FC = () => {
                       <th className="px-4 py-3">Consumer A/C No.</th>
                       <th className="px-4 py-3">Plaza / Type</th>
                       <th className="px-4 py-3">Asset / Location</th>
-                      <th className="px-4 py-3">Bill Number</th>
-                      <th className="px-4 py-3">Receipt No.</th>
+                      {billMonth === 'ALL' ? (
+                        <>
+                          <th className="px-4 py-3 text-right">Billed Mo</th>
+                          <th className="px-4 py-3 text-right text-emerald-400">Paid Mo</th>
+                          <th className="px-4 py-3 text-right text-amber-400">Unpaid Mo</th>
+                          <th className="px-4 py-3 text-right text-sky-400">Gen Pend Mo</th>
+                        </>
+                      ) : (
+                        <>
+                          <th className="px-4 py-3">Bill Number</th>
+                          <th className="px-4 py-3">Receipt No.</th>
+                        </>
+                      )}
                       <th className="px-4 py-3 text-right">Billed (₹)</th>
                       <th className="px-4 py-3 text-right">Paid (₹)</th>
                       <th className="px-4 py-3 text-right">Outstanding (₹)</th>
@@ -852,8 +1062,27 @@ export const Consumer60AuditView: React.FC = () => {
                         <td className="px-4 py-2.5 text-slate-400">
                           <span className="text-slate-200">{row.asset_code}</span> · {row.location}
                         </td>
-                        <td className="px-4 py-2.5 font-mono text-slate-200">{row.bill_number}</td>
-                        <td className="px-4 py-2.5 font-mono text-slate-300">{row.receipt_no}</td>
+                        {billMonth === 'ALL' ? (
+                          <>
+                            <td className="px-4 py-2.5 font-mono text-right text-slate-200">
+                              {row.months_billed_count ?? 0} / {activeMonthsCount}
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-right text-emerald-400 font-bold">
+                              {row.months_paid_count ?? 0}
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-right text-amber-400 font-bold">
+                              {row.months_unpaid_count ?? 0}
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-right text-sky-400 font-bold">
+                              {row.months_gen_pending_count ?? 0}
+                            </td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="px-4 py-2.5 font-mono text-slate-200">{row.bill_number}</td>
+                            <td className="px-4 py-2.5 font-mono text-slate-300">{row.receipt_no}</td>
+                          </>
+                        )}
                         <td className="px-4 py-2.5 font-mono text-right text-slate-200">
                           {formatInr(row.total_amount_payable)}
                         </td>
@@ -866,11 +1095,11 @@ export const Consumer60AuditView: React.FC = () => {
                         <td className="px-4 py-2.5">
                           <span
                             className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                              row.audit_status === 'BILLED & PAYMENT DONE'
+                              row.audit_status === 'BILLED & PAYMENT DONE' || row.audit_status === 'ALL CYCLES PAID'
                                 ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                                : row.audit_status === 'BILLED · PAYMENT NOT DONE'
+                                : row.audit_status.includes('PAYMENT NOT DONE') || row.audit_status.includes('PAYMENT PENDING')
                                 ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                                : row.audit_status === 'BILLED · PARTIAL BALANCE'
+                                : row.audit_status.includes('PARTIAL')
                                 ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
                                 : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
                             }`}
@@ -902,22 +1131,32 @@ export const Consumer60AuditView: React.FC = () => {
                     </p>
                   </div>
                 </div>
-                {filteredNonMaster.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={selectedKeys.size === 0 || deleting}
-                    onClick={() => {
-                      const chosen = filteredNonMaster.filter((r) =>
-                        selectedKeys.has(rowUniqueKey(r))
-                      );
-                      setPendingConfirm({ mode: 'bulk', items: chosen });
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-rose-500 hover:bg-rose-400 text-slate-950 disabled:opacity-40 transition shrink-0"
+                <div className="flex items-center gap-2 shrink-0">
+                  <a
+                    href={excelUrlFor('non-master')}
+                    download
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Delete Selected ({selectedKeys.size})
-                  </button>
-                )}
+                    <Download className="w-3.5 h-3.5" />
+                    Export (.xlsx)
+                  </a>
+                  {filteredNonMaster.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={selectedKeys.size === 0 || deleting}
+                      onClick={() => {
+                        const chosen = filteredNonMaster.filter((r) =>
+                          selectedKeys.has(rowUniqueKey(r))
+                        );
+                        setPendingConfirm({ mode: 'bulk', items: chosen });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-rose-500 hover:bg-rose-400 text-slate-950 disabled:opacity-40 transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Delete Selected ({selectedKeys.size})
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Inline Confirmation Bar */}

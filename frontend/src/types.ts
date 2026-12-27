@@ -233,6 +233,13 @@ export interface Consumer60MatrixItem {
   total_amount_payable: number;
   amount_paid: number;
   outstanding_balance: number;
+  pending_months_count?: number;
+  total_active_months?: number;
+  months_billed_count?: number;
+  months_paid_count?: number;
+  months_unpaid_count?: number;
+  months_partial_count?: number;
+  months_gen_pending_count?: number;
   audit_status: string;
 }
 
@@ -261,6 +268,7 @@ export interface Consumer60AuditResponse {
   filtered_master_total: number;
   selected_month: string;
   matrix_month: string;
+  latest_month?: string;
   available_months: string[];
   monthly_summary: Consumer60MonthlySummary[];
   billed_payment_not_done: Consumer60BilledItem[];
@@ -272,6 +280,7 @@ export interface Consumer60AuditResponse {
   kpis: {
     master_total: number;
     filtered_master_total: number;
+    active_months_count?: number;
     billed_and_paid_count: number;
     billed_payment_not_done_count: number;
     bill_generation_pending_count: number;

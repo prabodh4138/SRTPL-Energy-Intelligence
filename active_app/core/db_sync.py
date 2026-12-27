@@ -9435,12 +9435,14 @@ def compute_consumer_60_audit_report(
     toll_plaza: str = "ALL",
     bill_type: str = "ALL",
     include_partial: bool = False,
+    search: str = "",
 ) -> dict[str, Any]:
     """Build complete audit dataset exclusively for the 60 authorized consumers plus detected out-of-60 rogue records."""
     master_list, master_set = get_authorized_60_consumer_accounts()
     p_filter = str(toll_plaza or "ALL").strip().upper()
     t_filter = str(bill_type or "ALL").strip().upper()
     m_filter = _safe_norm_month(bill_month) if (bill_month and str(bill_month).strip().upper() != "ALL") else "ALL"
+    search_q = str(search or "").strip().lower()
 
     target_consumers = [
         c for c in master_list
@@ -9487,14 +9489,16 @@ def compute_consumer_60_audit_report(
             month_consumer_rows.setdefault(norm_m, {}).setdefault(ac, []).append(raw)
 
     sorted_months = sorted(all_months_set, key=_m_sort, reverse=True)
-    matrix_month = m_filter if m_filter != "ALL" else (sorted_months[0] if sorted_months else "")
+    latest_month = sorted_months[0] if sorted_months else ""
+    matrix_month = m_filter if m_filter != "ALL" else latest_month
+    active_months = sorted_months if m_filter == "ALL" else [m_filter]
 
-    monthly_summary: list[dict[str, Any]] = []
+    all_monthly_summary: list[dict[str, Any]] = []
     billed_payment_not_done: list[dict[str, Any]] = []
     billed_and_paid: list[dict[str, Any]] = []
     billed_partial: list[dict[str, Any]] = []
 
-    for mo in sorted_months:
+    for mo in active_months:
         by_ac = month_consumer_rows.get(mo, {})
         mo_billed_cnt = len(by_ac)
         mo_paid_cnt = 0
@@ -9525,9 +9529,6 @@ def compute_consumer_60_audit_report(
             mo_billed_amt += tot_billed
             mo_paid_amt += tot_paid
             mo_out_amt += tot_out
-
-            if m_filter != "ALL" and mo != m_filter:
-                continue
 
             primary = rows_list[0]
             bill_nums = ", ".join(dict.fromkeys(str(x.get("bill_number") or "").strip() for x in rows_list if x.get("bill_number")))
@@ -9562,7 +9563,7 @@ def compute_consumer_60_audit_report(
             else:
                 billed_payment_not_done.append(entry)
 
-        monthly_summary.append({
+        all_monthly_summary.append({
             "bill_month": mo,
             "target_consumers": target_count,
             "billed_total_consumers": mo_billed_cnt,
@@ -9578,48 +9579,153 @@ def compute_consumer_60_audit_report(
             "clearance_pct": round((mo_paid_cnt / mo_billed_cnt * 100.0), 1) if mo_billed_cnt > 0 else 0.0,
         })
 
-    # Bill Generation Pending & Complete 60-Consumer Matrix for `matrix_month`
-    bill_generation_pending: list[dict[str, Any]] = []
-    consumer_60_matrix: list[dict[str, Any]] = []
-    matrix_by_ac = month_consumer_rows.get(matrix_month, {}) if matrix_month else {}
+    # Bill Generation Pending across ALL active_months (all 23 months when ALL, or selected month)
+    pending_months_by_ac: dict[str, int] = {}
+    for mo in active_months:
+        by_ac = month_consumer_rows.get(mo, {})
+        for meta in target_consumers:
+            ac = str(meta.get("consumer_account_no") or "").strip()
+            if ac not in by_ac:
+                pending_months_by_ac[ac] = pending_months_by_ac.get(ac, 0) + 1
 
+    bill_generation_pending: list[dict[str, Any]] = []
+    for mo in active_months:
+        by_ac = month_consumer_rows.get(mo, {})
+        for meta in target_consumers:
+            ac = str(meta.get("consumer_account_no") or "").strip()
+            if ac not in by_ac:
+                bill_generation_pending.append({
+                    "consumer_account_no": ac,
+                    "bill_month": mo,
+                    "toll_plaza_id": str(meta.get("toll_plaza_id") or "TP01"),
+                    "bill_type": str(meta.get("bill_type") or "LT"),
+                    "consumer_scope": str(meta.get("consumer_scope") or "HIGHWAY"),
+                    "asset_code": str(meta.get("asset_code") or "—"),
+                    "location": str(meta.get("location") or "—"),
+                    "division_name": str(meta.get("division_name") or "SED"),
+                    "sanctioned_load_kw": float(_clean_kpi_num(meta.get("sanctioned_load_kw"), 10.0)),
+                    "bill_number": "—",
+                    "receipt_no": "—",
+                    "total_amount_payable": 0.0,
+                    "amount_paid": 0.0,
+                    "outstanding_balance": 0.0,
+                    "pending_months_count": pending_months_by_ac.get(ac, 1),
+                    "total_active_months": len(active_months),
+                    "audit_status": "BILL GENERATION PENDING",
+                })
+
+    # Complete 60-Consumer Matrix: single-month detail when m_filter != ALL, or rolled-up across all months when ALL
+    consumer_60_matrix: list[dict[str, Any]] = []
     for meta in target_consumers:
         ac = str(meta.get("consumer_account_no") or "").strip()
-        rows_list = matrix_by_ac.get(ac)
-        if not rows_list:
-            gen_row = {
-                "consumer_account_no": ac,
-                "bill_month": matrix_month or "—",
-                "toll_plaza_id": str(meta.get("toll_plaza_id") or "TP01"),
-                "bill_type": str(meta.get("bill_type") or "LT"),
-                "consumer_scope": str(meta.get("consumer_scope") or "HIGHWAY"),
-                "asset_code": str(meta.get("asset_code") or "—"),
-                "location": str(meta.get("location") or "—"),
-                "division_name": str(meta.get("division_name") or "SED"),
-                "sanctioned_load_kw": float(_clean_kpi_num(meta.get("sanctioned_load_kw"), 10.0)),
-                "bill_number": "—",
-                "receipt_no": "—",
-                "total_amount_payable": 0.0,
-                "amount_paid": 0.0,
-                "outstanding_balance": 0.0,
-                "audit_status": "BILL GENERATION PENDING",
-            }
-            bill_generation_pending.append(gen_row)
-            consumer_60_matrix.append(gen_row)
-        else:
-            primary = rows_list[0]
-            tot_billed = round(sum(_clean_kpi_num(x.get("total_amount_payable")) for x in rows_list), 2)
-            tot_paid = round(sum(_clean_kpi_num(x.get("amount_paid")) for x in rows_list), 2)
-            tot_out = round(max(0.0, tot_billed - tot_paid), 2)
-            if tot_out <= 1.0 and tot_paid > 0.0:
-                a_stat = "BILLED & PAYMENT DONE"
-            elif tot_paid > 0.0:
-                a_stat = "BILLED · PARTIAL BALANCE"
+        if m_filter != "ALL":
+            rows_list = month_consumer_rows.get(m_filter, {}).get(ac)
+            if not rows_list:
+                consumer_60_matrix.append({
+                    "consumer_account_no": ac,
+                    "bill_month": m_filter,
+                    "toll_plaza_id": str(meta.get("toll_plaza_id") or "TP01"),
+                    "bill_type": str(meta.get("bill_type") or "LT"),
+                    "consumer_scope": str(meta.get("consumer_scope") or "HIGHWAY"),
+                    "asset_code": str(meta.get("asset_code") or "—"),
+                    "location": str(meta.get("location") or "—"),
+                    "division_name": str(meta.get("division_name") or "SED"),
+                    "sanctioned_load_kw": float(_clean_kpi_num(meta.get("sanctioned_load_kw"), 10.0)),
+                    "bill_number": "—",
+                    "receipt_no": "—",
+                    "total_amount_payable": 0.0,
+                    "amount_paid": 0.0,
+                    "outstanding_balance": 0.0,
+                    "months_billed_count": 0,
+                    "months_paid_count": 0,
+                    "months_unpaid_count": 0,
+                    "months_partial_count": 0,
+                    "months_gen_pending_count": 1,
+                    "audit_status": "BILL GENERATION PENDING",
+                })
             else:
-                a_stat = "BILLED · PAYMENT NOT DONE"
+                primary = rows_list[0]
+                tot_billed = round(sum(_clean_kpi_num(x.get("total_amount_payable")) for x in rows_list), 2)
+                tot_paid = round(sum(_clean_kpi_num(x.get("amount_paid")) for x in rows_list), 2)
+                tot_out = round(max(0.0, tot_billed - tot_paid), 2)
+                if tot_out <= 1.0 and tot_paid > 0.0:
+                    a_stat = "BILLED & PAYMENT DONE"
+                    m_p, m_u, m_pt = 1, 0, 0
+                elif tot_paid > 0.0:
+                    a_stat = "BILLED · PARTIAL BALANCE"
+                    m_p, m_u, m_pt = 0, 0, 1
+                else:
+                    a_stat = "BILLED · PAYMENT NOT DONE"
+                    m_p, m_u, m_pt = 0, 1, 0
+                consumer_60_matrix.append({
+                    "consumer_account_no": ac,
+                    "bill_month": m_filter,
+                    "toll_plaza_id": str(meta.get("toll_plaza_id") or "TP01"),
+                    "bill_type": str(meta.get("bill_type") or "LT"),
+                    "consumer_scope": str(meta.get("consumer_scope") or "HIGHWAY"),
+                    "asset_code": str(meta.get("asset_code") or "—"),
+                    "location": str(meta.get("location") or "—"),
+                    "division_name": str(meta.get("division_name") or "SED"),
+                    "sanctioned_load_kw": float(_clean_kpi_num(meta.get("sanctioned_load_kw"), 10.0)),
+                    "bill_number": ", ".join(dict.fromkeys(str(x.get("bill_number") or "").strip() for x in rows_list if x.get("bill_number"))),
+                    "receipt_no": ", ".join(dict.fromkeys(str(x.get("receipt_no") or "").strip() for x in rows_list if x.get("receipt_no"))) or "—",
+                    "total_amount_payable": tot_billed,
+                    "amount_paid": tot_paid,
+                    "outstanding_balance": tot_out,
+                    "months_billed_count": 1,
+                    "months_paid_count": m_p,
+                    "months_unpaid_count": m_u,
+                    "months_partial_count": m_pt,
+                    "months_gen_pending_count": 0,
+                    "audit_status": a_stat,
+                })
+        else:
+            b_cycles = 0
+            p_cycles = 0
+            u_cycles = 0
+            pt_cycles = 0
+            gp_cycles = 0
+            tot_billed = 0.0
+            tot_paid = 0.0
+            tot_out = 0.0
+            latest_bill_no = ""
+            latest_rec_no = ""
+            for mo in active_months:
+                rows_list = month_consumer_rows.get(mo, {}).get(ac)
+                if not rows_list:
+                    gp_cycles += 1
+                    continue
+                b_cycles += 1
+                if not latest_bill_no:
+                    latest_bill_no = ", ".join(dict.fromkeys(str(x.get("bill_number") or "").strip() for x in rows_list if x.get("bill_number")))
+                    latest_rec_no = ", ".join(dict.fromkeys(str(x.get("receipt_no") or "").strip() for x in rows_list if x.get("receipt_no")))
+                mb = round(sum(_clean_kpi_num(x.get("total_amount_payable")) for x in rows_list), 2)
+                mp = round(sum(_clean_kpi_num(x.get("amount_paid")) for x in rows_list), 2)
+                mo_out = round(max(0.0, mb - mp), 2)
+                tot_billed += mb
+                tot_paid += mp
+                tot_out += mo_out
+                if mo_out <= 1.0 and mp > 0.0:
+                    p_cycles += 1
+                elif mp > 0.0:
+                    pt_cycles += 1
+                else:
+                    u_cycles += 1
+
+            if b_cycles == 0:
+                a_stat = "BILL GENERATION PENDING"
+            elif u_cycles > 0:
+                a_stat = f"{u_cycles} MO PAYMENT PENDING"
+            elif gp_cycles > 0:
+                a_stat = f"{gp_cycles} MO GEN PENDING"
+            elif pt_cycles > 0:
+                a_stat = f"{pt_cycles} MO PARTIAL"
+            else:
+                a_stat = "ALL CYCLES PAID"
+
             consumer_60_matrix.append({
                 "consumer_account_no": ac,
-                "bill_month": matrix_month,
+                "bill_month": f"ALL ({len(active_months)} mo)",
                 "toll_plaza_id": str(meta.get("toll_plaza_id") or "TP01"),
                 "bill_type": str(meta.get("bill_type") or "LT"),
                 "consumer_scope": str(meta.get("consumer_scope") or "HIGHWAY"),
@@ -9627,24 +9733,67 @@ def compute_consumer_60_audit_report(
                 "location": str(meta.get("location") or "—"),
                 "division_name": str(meta.get("division_name") or "SED"),
                 "sanctioned_load_kw": float(_clean_kpi_num(meta.get("sanctioned_load_kw"), 10.0)),
-                "bill_number": ", ".join(dict.fromkeys(str(x.get("bill_number") or "").strip() for x in rows_list if x.get("bill_number"))),
-                "receipt_no": ", ".join(dict.fromkeys(str(x.get("receipt_no") or "").strip() for x in rows_list if x.get("receipt_no"))) or "—",
-                "total_amount_payable": tot_billed,
-                "amount_paid": tot_paid,
-                "outstanding_balance": tot_out,
+                "bill_number": f"{b_cycles}/{len(active_months)} billed",
+                "receipt_no": f"{p_cycles} paid · {u_cycles} unpaid",
+                "total_amount_payable": round(tot_billed, 2),
+                "amount_paid": round(tot_paid, 2),
+                "outstanding_balance": round(tot_out, 2),
+                "months_billed_count": b_cycles,
+                "months_paid_count": p_cycles,
+                "months_unpaid_count": u_cycles,
+                "months_partial_count": pt_cycles,
+                "months_gen_pending_count": gp_cycles,
                 "audit_status": a_stat,
             })
 
+    # Filter non_master_records by selected month (preserving blank/undated rogue rows) and apply search across all lists
+    if m_filter != "ALL":
+        non_master_records = [
+            r for r in non_master_records
+            if not str(r.get("bill_month") or "").strip()
+            or str(r.get("bill_month") or "").strip() in ("—", "-", "?", "UNKNOWN")
+            or _safe_norm_month(r.get("bill_month") or "") == m_filter
+        ]
+
+    def _matches_search(row: dict[str, Any]) -> bool:
+        if not search_q:
+            return True
+        fields = (
+            row.get("consumer_account_no"),
+            row.get("bill_number"),
+            row.get("receipt_no"),
+            row.get("document_no"),
+            row.get("bill_month"),
+            row.get("toll_plaza_id"),
+            row.get("bill_type"),
+            row.get("location"),
+            row.get("asset_code"),
+            row.get("source_filename"),
+            row.get("source_table"),
+            row.get("audit_status"),
+            row.get("payment_status"),
+        )
+        return any(search_q in str(f).lower() for f in fields if f)
+
+    if search_q:
+        billed_payment_not_done = [r for r in billed_payment_not_done if _matches_search(r)]
+        bill_generation_pending = [r for r in bill_generation_pending if _matches_search(r)]
+        billed_and_paid = [r for r in billed_and_paid if _matches_search(r)]
+        billed_partial = [r for r in billed_partial if _matches_search(r)]
+        consumer_60_matrix = [r for r in consumer_60_matrix if _matches_search(r)]
+        non_master_records = [r for r in non_master_records if _matches_search(r)]
+
     # Compute top KPI summary across filtered scope
-    active_summary = next((s for s in monthly_summary if s["bill_month"] == matrix_month), None)
+    active_summary = next((s for s in all_monthly_summary if s["bill_month"] == matrix_month), None)
     return {
         "status": "SUCCESS",
         "master_total": len(master_list),
         "filtered_master_total": target_count,
         "selected_month": m_filter,
         "matrix_month": matrix_month,
+        "latest_month": latest_month,
         "available_months": sorted_months,
-        "monthly_summary": monthly_summary,
+        "monthly_summary": all_monthly_summary,
         "billed_payment_not_done": billed_payment_not_done,
         "bill_generation_pending": bill_generation_pending,
         "billed_and_paid": billed_and_paid,
@@ -9654,6 +9803,7 @@ def compute_consumer_60_audit_report(
         "kpis": {
             "master_total": len(master_list),
             "filtered_master_total": target_count,
+            "active_months_count": len(active_months),
             "billed_and_paid_count": len(billed_and_paid),
             "billed_payment_not_done_count": len(billed_payment_not_done),
             "bill_generation_pending_count": len(bill_generation_pending),
@@ -9662,8 +9812,8 @@ def compute_consumer_60_audit_report(
             "active_month_paid_count": active_summary["billed_and_paid_count"] if active_summary else 0,
             "active_month_unpaid_count": active_summary["billed_payment_pending_count"] if active_summary else 0,
             "active_month_gen_pending_count": active_summary["bill_generation_pending_count"] if active_summary else target_count,
-            "total_billed_amount": round(sum(x["total_billed_amount"] for x in monthly_summary if m_filter == "ALL" or x["bill_month"] == m_filter), 2),
-            "total_paid_amount": round(sum(x["total_paid_amount"] for x in monthly_summary if m_filter == "ALL" or x["bill_month"] == m_filter), 2),
+            "total_billed_amount": round(sum(x["total_billed_amount"] for x in all_monthly_summary), 2),
+            "total_paid_amount": round(sum(x["total_paid_amount"] for x in all_monthly_summary), 2),
             "total_pending_amount": round(sum(x["total_amount_payable"] - x["amount_paid"] for x in billed_payment_not_done), 2),
         },
     }
