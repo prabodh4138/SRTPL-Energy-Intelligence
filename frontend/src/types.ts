@@ -34,6 +34,7 @@ export interface CandidateResult {
   payload: Record<string, any>;
   identifier?: string;
   candidate_id?: string;
+  item_kind?: 'BILL' | 'RECEIPT';
   is_receipt?: boolean;
 }
 
@@ -65,7 +66,9 @@ export interface OfficialBill {
 
 export interface ReviewQueueItem {
   candidate_id: string;
+  item_kind?: 'BILL' | 'RECEIPT';
   bill_number: string;
+  receipt_no?: string;
   consumer_account_no: string;
   bill_month: string;
   bill_basis: string;

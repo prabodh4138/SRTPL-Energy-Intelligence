@@ -5172,29 +5172,25 @@ def save_payment_receipt(receipt_record: dict[str, Any], prevent_duplicates: boo
 
 
 
+    cloud_error = None
     if client:
-
-        try:
-
-            client.table("payment_receipts").upsert(db_payload, on_conflict="receipt_no").execute()
-
-            cloud_synced = True
-
-        except Exception:
-
+        cleaned_rec = dict(db_payload)
+        for _ in range(10):
             try:
-
-                # Fallback if office_name column not yet present in remote cache
-
-                safe_payload = {k: v for k, v in db_payload.items() if k != "office_name"}
-
-                client.table("payment_receipts").upsert(safe_payload, on_conflict="receipt_no").execute()
-
+                client.table("payment_receipts").upsert(cleaned_rec, on_conflict="receipt_no").execute()
                 cloud_synced = True
-
-            except Exception:
-
-                pass
+                cloud_error = None
+                break
+            except Exception as exc:
+                cloud_error = str(exc)
+                missing_col = _extract_missing_column(cloud_error)
+                if missing_col and missing_col in cleaned_rec:
+                    cleaned_rec.pop(missing_col, None)
+                    continue
+                if "office_name" in cleaned_rec:
+                    cleaned_rec.pop("office_name", None)
+                    continue
+                break
 
 
 
@@ -5332,7 +5328,12 @@ def save_payment_receipt(receipt_record: dict[str, Any], prevent_duplicates: boo
 
     invalidate_db_caches("receipts", "bills")
 
-    return {"status": "SUCCESS", "cloud_synced": cloud_synced, "payload": receipt_record}
+    return {
+        "status": "SUCCESS" if (cloud_synced or not client) else "ERROR",
+        "cloud_synced": cloud_synced,
+        "cloud_error": cloud_error,
+        "payload": receipt_record,
+    }
 
 
 
@@ -6843,18 +6844,32 @@ def get_bill_review_queue() -> pd.DataFrame:
 
 
 
+_IN_MEMORY_UNPOSTED_ARCHIVE: list[dict[str, Any]] = []
+
 _BILL_REVIEW_QUEUE_COLUMNS = {
-    "candidate_id", "bill_number", "consumer_account_no", "toll_plaza_id",
-    "bill_type", "consumer_scope", "bill_month", "bill_basis", "amount", "units",
-    "exception_reason", "hold_reason_code", "status", "raw_payload", "source_filename",
-    "sanctioned_load_kw", "contract_demand", "security_deposit", "md", "cuml_md_kva",
-    "cuml_md_kw", "dps_rs", "rebate_date", "meter_sl_no", "section", "sub_division",
-    "tariff_category", "net_payable_amount_before_rbt_dt_rs", "net_payable_amount_after_rbt_dt_rs",
+    "candidate_id", "item_kind", "bill_number", "receipt_no", "consumer_account_no",
+    "consumer_name", "toll_plaza_id", "bill_type", "consumer_scope", "bill_month",
+    "bill_basis", "amount", "units", "exception_reason", "hold_reason_code", "status",
+    "raw_payload", "source_filename", "payment_type", "collections_date",
+    "transaction_id", "category", "sanctioned_load_kw", "contract_demand",
+    "security_deposit", "md", "cuml_md_kva", "cuml_md_kw", "dps_rs", "rebate_date",
+    "meter_sl_no", "section", "sub_division", "tariff_category",
+    "net_payable_amount_before_rbt_dt_rs", "net_payable_amount_after_rbt_dt_rs",
+    "is_edited", "edited_by", "edited_at", "edit_notes",
 }
 
 _CORRECTION_TO_RAW_ALIASES: dict[str, tuple[str, ...]] = {
     "bill_number": ("Bill Number",),
-    "consumer_account_no": ("Consumer A/c No.",),
+    "receipt_no": ("Receipt No", "receipt_number"),
+    "consumer_account_no": ("Consumer A/c No.", "Consumer No", "consumer_no", "account_no", "Account NO"),
+    "consumer_no": ("Consumer No", "consumer_account_no", "Consumer A/c No.", "account_no", "Account NO"),
+    "account_no": ("Account NO", "consumer_no", "consumer_account_no"),
+    "consumer_name": ("Consumer Name",),
+    "payment_type": ("Payment Type", "payment_mode"),
+    "collections_date": ("Collections Date",),
+    "transaction_id": ("Transaction ID",),
+    "category": ("Category",),
+    "amount_paid": ("Amount Paid", "amount"),
     "bill_month": ("Bill Month",),
     "bill_period": ("Bill Period",),
     "bill_days": ("Bill Days/Months",),
@@ -6899,13 +6914,13 @@ _CORRECTION_TO_RAW_ALIASES: dict[str, tuple[str, ...]] = {
     "prompt_rebate": ("Rebate Allowable",),
     "net_payable_amount_before_rbt_dt_rs": ("Net Payable Amount Before Rbt. Dt.(Rs.)", "total_amount_payable", "amount"),
     "total_amount_payable": ("Net Payable Amount Before Rbt. Dt.(Rs.)", "net_payable_amount_before_rbt_dt_rs", "amount"),
-    "amount": ("Net Payable Amount Before Rbt. Dt.(Rs.)", "net_payable_amount_before_rbt_dt_rs", "total_amount_payable"),
+    "amount": ("Net Payable Amount Before Rbt. Dt.(Rs.)", "net_payable_amount_before_rbt_dt_rs", "total_amount_payable", "amount_paid", "Amount Paid"),
     "net_payable_amount_after_rbt_dt_rs": ("Net Payable Amount After Rbt. Dt.(Rs.)", "net_after_rebate"),
     "net_after_rebate": ("Net Payable Amount After Rbt. Dt.(Rs.)", "net_payable_amount_after_rbt_dt_rs"),
     "toll_plaza_id": ("Toll Plaza ID",),
     "bill_type": ("Bill Type",),
     "consumer_scope": ("Consumer Scope",),
-    "source_filename": ("Source PDF",),
+    "source_filename": ("Source PDF", "source_pdf"),
     "verification_status": ("Audit Verdict",),
 }
 
@@ -7007,8 +7022,37 @@ def _merge_review_candidate_with_corrections(
 
     corr = {k: v for k, v in (corrections or {}).items() if v is not None}
 
+    item_kind = str(
+        corr.get("item_kind")
+        or merged.get("item_kind")
+        or ("RECEIPT" if (corr.get("receipt_no") or merged.get("receipt_no") or merged.get("Receipt No")) and not (corr.get("bill_number") or merged.get("bill_number") or merged.get("Bill Number")) else "BILL")
+    ).strip().upper()
+    if item_kind not in ("BILL", "RECEIPT"):
+        item_kind = "BILL"
+    merged["item_kind"] = item_kind
+
+    # Keep consumer_no / account_no / consumer_account_no aligned for receipts & bills
+    if item_kind == "RECEIPT":
+        rec_cno = str(
+            _pick_defined(corr, "consumer_no", "consumer_account_no", "account_no")
+            or _pick_defined(merged, "consumer_no", "Consumer No", "consumer_account_no", "account_no", "Account NO")
+            or ""
+        ).strip()
+        if rec_cno:
+            merged["consumer_account_no"] = rec_cno
+            merged["consumer_no"] = rec_cno
+            merged["account_no"] = rec_cno
+        if corr:
+            pay_r = _pick_defined(corr, "amount_paid", "amount", "total_amount_payable")
+            if pay_r is not None:
+                p_num = _num(pay_r)
+                corr.setdefault("amount_paid", p_num)
+                corr.setdefault("amount", p_num)
+            if corr.get("payment_type"):
+                corr["payment_type"] = str(corr["payment_type"]).strip().upper()
+
     # Resolve consumer dimensions if consumer A/C changed or metadata is blank
-    ac_no = str(corr.get("consumer_account_no") or merged.get("consumer_account_no") or merged.get("Consumer A/c No.") or "").strip()
+    ac_no = str(corr.get("consumer_account_no") or corr.get("consumer_no") or merged.get("consumer_account_no") or merged.get("Consumer A/c No.") or merged.get("Consumer No") or "").strip()
     prev_ac = str(merged.get("consumer_account_no") or merged.get("Consumer A/c No.") or "").strip()
     if ac_no and (ac_no != prev_ac or not merged.get("toll_plaza_id")):
         try:
@@ -7022,32 +7066,33 @@ def _merge_review_candidate_with_corrections(
             pass
 
     if corr:
-        # Handle slab vs total units consistency cleanly
-        slabs_edited = any(k in corr for k in ("slab_normal_kwh", "slab_peak_kwh", "slab_solar_kwh"))
-        tot_edited = any(k in corr for k in ("total_billed_kwh", "units"))
-        if slabs_edited and not tot_edited:
-            s_n = _num(_pick_defined({**merged, **corr}, "slab_normal_kwh", "Slab Normal - KWH"))
-            s_p = _num(_pick_defined({**merged, **corr}, "slab_peak_kwh", "Slab Peak - KWH"))
-            s_s = _num(_pick_defined({**merged, **corr}, "slab_solar_kwh", "Slab Solar - KWH"))
-            tot_u = round(s_n + s_p + s_s, 2)
-            corr["total_billed_kwh"] = tot_u
-            corr["units"] = tot_u
-        elif tot_edited and not slabs_edited:
-            tot_u = _num(_pick_defined(corr, "total_billed_kwh", "units"))
-            corr["total_billed_kwh"] = tot_u
-            corr["units"] = tot_u
-            cur_p = _num(_pick_defined(merged, "slab_peak_kwh", "Slab Peak - KWH"))
-            cur_s = _num(_pick_defined(merged, "slab_solar_kwh", "Slab Solar - KWH"))
-            if cur_p == 0.0 and cur_s == 0.0:
-                corr["slab_normal_kwh"] = tot_u
+        if item_kind == "BILL":
+            # Handle slab vs total units consistency cleanly
+            slabs_edited = any(k in corr for k in ("slab_normal_kwh", "slab_peak_kwh", "slab_solar_kwh"))
+            tot_edited = any(k in corr for k in ("total_billed_kwh", "units"))
+            if slabs_edited and not tot_edited:
+                s_n = _num(_pick_defined({**merged, **corr}, "slab_normal_kwh", "Slab Normal - KWH"))
+                s_p = _num(_pick_defined({**merged, **corr}, "slab_peak_kwh", "Slab Peak - KWH"))
+                s_s = _num(_pick_defined({**merged, **corr}, "slab_solar_kwh", "Slab Solar - KWH"))
+                tot_u = round(s_n + s_p + s_s, 2)
+                corr["total_billed_kwh"] = tot_u
+                corr["units"] = tot_u
+            elif tot_edited and not slabs_edited:
+                tot_u = _num(_pick_defined(corr, "total_billed_kwh", "units"))
+                corr["total_billed_kwh"] = tot_u
+                corr["units"] = tot_u
+                cur_p = _num(_pick_defined(merged, "slab_peak_kwh", "Slab Peak - KWH"))
+                cur_s = _num(_pick_defined(merged, "slab_solar_kwh", "Slab Solar - KWH"))
+                if cur_p == 0.0 and cur_s == 0.0:
+                    corr["slab_normal_kwh"] = tot_u
 
-        # Keep payable aliases aligned when operator edits primary payable/amount field
-        pay_val = _pick_defined(corr, "total_amount_payable", "net_payable_amount_before_rbt_dt_rs", "amount")
-        if pay_val is not None:
-            p_num = _num(pay_val)
-            corr.setdefault("total_amount_payable", p_num)
-            corr.setdefault("net_payable_amount_before_rbt_dt_rs", p_num)
-            corr.setdefault("amount", p_num)
+            # Keep payable aliases aligned when operator edits primary payable/amount field
+            pay_val = _pick_defined(corr, "total_amount_payable", "net_payable_amount_before_rbt_dt_rs", "amount")
+            if pay_val is not None:
+                p_num = _num(pay_val)
+                corr.setdefault("total_amount_payable", p_num)
+                corr.setdefault("net_payable_amount_before_rbt_dt_rs", p_num)
+                corr.setdefault("amount", p_num)
 
         # Propagate edits into merged candidate and all aliases inside raw_payload
         raw_updated = dict(base_bill)
@@ -7071,11 +7116,13 @@ def _merge_review_candidate_with_corrections(
                     raw_updated[snake_k] = val
                     break
 
+        merged["item_kind"] = item_kind
         merged["is_edited"] = True
         merged["edited_by"] = str(corr.get("edited_by") or merged.get("edited_by") or "Admin")
         merged["edited_at"] = datetime.now(timezone.utc).isoformat()
         if "edit_notes" in corr and corr["edit_notes"] is not None:
             merged["edit_notes"] = str(corr["edit_notes"])
+        raw_updated["item_kind"] = item_kind
         raw_updated["is_edited"] = True
         raw_updated["edited_by"] = merged["edited_by"]
         raw_updated["edited_at"] = merged["edited_at"]
@@ -7090,6 +7137,14 @@ def _merge_review_candidate_with_corrections(
         if isinstance(merged.get("raw_payload"), dict):
             merged["raw_payload"]["Bill Month"] = norm_m
             merged["raw_payload"]["bill_month"] = norm_m
+
+    if item_kind == "RECEIPT":
+        r_amt = _num(_pick_defined(merged, "amount_paid", "Amount Paid", "amount", "total_amount_payable"))
+        merged["amount"] = round(r_amt, 2)
+        merged["amount_paid"] = round(r_amt, 2)
+        merged["units"] = 0.0
+        merged["total_billed_kwh"] = 0.0
+        return merged, {}
 
     # Ensure units/amount synced cleanly
     s_norm = _num(_pick_defined(merged, "slab_normal_kwh", "Slab Normal - KWH"))
@@ -7140,6 +7195,93 @@ def _merge_review_candidate_with_corrections(
     return merged, v_new
 
 
+def record_unposted_extraction_archive(
+    record: dict[str, Any],
+    disposition_status: str,
+    reason: str = "",
+    actor: str = "Admin",
+) -> dict[str, Any]:
+    """Persist an immutable snapshot into public.unposted_extraction_archive for HELD/EDITED/POSTED/REJECTED/DELETED/RESTORED lifecycle."""
+    archive_id = _safe_uuid()
+    item_kind = str(record.get("item_kind") or ("RECEIPT" if record.get("receipt_no") and not record.get("bill_number") else "BILL")).upper()
+    entry = {
+        "archive_id": archive_id,
+        "candidate_id": str(record.get("candidate_id") or "") or None,
+        "item_kind": item_kind,
+        "bill_number": str(record.get("bill_number") or "") or None,
+        "receipt_no": str(record.get("receipt_no") or "") or None,
+        "consumer_account_no": str(record.get("consumer_account_no") or record.get("consumer_no") or "") or None,
+        "toll_plaza_id": str(record.get("toll_plaza_id") or "") or None,
+        "bill_type": str(record.get("bill_type") or "") or None,
+        "bill_month": _safe_norm_month(record.get("bill_month") or "") or None,
+        "amount": round(_clean_kpi_num(record.get("amount") or record.get("amount_paid") or record.get("total_amount_payable")), 2),
+        "units": round(_clean_kpi_num(record.get("units") or record.get("total_billed_kwh")), 2),
+        "hold_reason_code": str(record.get("hold_reason_code") or "") or None,
+        "disposition_status": str(disposition_status).upper(),
+        "disposition_reason": str(reason or record.get("exception_reason") or record.get("rejection_reason") or ""),
+        "actor": str(actor or "Admin"),
+        "source_filename": str(record.get("source_filename") or record.get("source_pdf") or "") or None,
+        "raw_payload": _json_safe_value(record.get("raw_payload") or record),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    entry = {k: v for k, v in entry.items() if v is not None}
+
+    _IN_MEMORY_UNPOSTED_ARCHIVE.insert(0, entry)
+    if len(_IN_MEMORY_UNPOSTED_ARCHIVE) > 500:
+        del _IN_MEMORY_UNPOSTED_ARCHIVE[500:]
+
+    client = get_supabase_client()
+    if client:
+        cleaned = {k: v for k, v in entry.items() if k != "created_at"}
+        for _ in range(8):
+            try:
+                client.table("unposted_extraction_archive").insert(cleaned).execute()
+                break
+            except Exception as exc:
+                missing_col = _extract_missing_column(str(exc))
+                if missing_col and missing_col in cleaned:
+                    cleaned.pop(missing_col, None)
+                    continue
+                break
+    return entry
+
+
+def get_unposted_extraction_archive(limit: int = 200) -> list[dict[str, Any]]:
+    """Return permanent lifecycle history of unposted bills and receipts from Supabase (or in-memory fallback)."""
+    client = get_supabase_client()
+    if client and not _is_relation_missing("unposted_extraction_archive", client):
+        try:
+            q = (
+                client.table("unposted_extraction_archive").select("*").order("created_at", desc=True).limit(limit)
+                if _is_cacheable_client(client)
+                else client.table("unposted_extraction_archive").select("*")
+            )
+            res = q.execute()
+            if res and res.data is not None:
+                return list(res.data)[:limit]
+        except Exception as exc:
+            _note_relation_error("unposted_extraction_archive", exc, client)
+    return list(_IN_MEMORY_UNPOSTED_ARCHIVE[:limit])
+
+
+def _delete_review_queue_row_only(candidate_id: str) -> None:
+    """Remove active draft row from bill_review_queue without recording a DELETED disposition (used after Post or Move to Reject)."""
+    client = get_supabase_client()
+    if client:
+        try:
+            client.table("bill_review_queue").delete().eq("candidate_id", candidate_id).execute()
+        except Exception:
+            pass
+
+    _IN_MEMORY_REVIEW_QUEUE.pop(candidate_id, None)
+    if "bill_review_queue" in st.session_state:
+        st.session_state["bill_review_queue"] = [
+            c for c in st.session_state["bill_review_queue"]
+            if str(c.get("candidate_id")) != str(candidate_id)
+        ]
+    invalidate_db_caches("review_queue")
+
+
 def _persist_review_queue_row(client: Any, db_row: dict[str, Any], is_update: bool = False) -> None:
     """Persist review candidate to Supabase `bill_review_queue`, pruning unavailable columns if needed."""
     if not client:
@@ -7163,11 +7305,19 @@ def _persist_review_queue_row(client: Any, db_row: dict[str, Any], is_update: bo
 
 def save_to_review_queue(candidate: dict[str, Any], prevent_duplicates: bool = True) -> dict[str, Any]:
 
-    """Adds an uncertain, mismatched or provisional bill to review queue with duplicate rejection."""
+    """Adds an uncertain, mismatched, failed-extraction, or unposted bill/receipt to the permanent Hold & Review table."""
+
+    item_kind = str(
+        candidate.get("item_kind")
+        or ("RECEIPT" if (candidate.get("receipt_no") or candidate.get("Receipt No")) and not (candidate.get("bill_number") or candidate.get("Bill Number")) else "BILL")
+    ).strip().upper()
+    if item_kind not in ("BILL", "RECEIPT"):
+        item_kind = "BILL"
 
     b_no = str(candidate.get("bill_number") or candidate.get("Bill Number") or "").strip()
+    r_no = str(candidate.get("receipt_no") or candidate.get("Receipt No") or "").strip()
 
-    if prevent_duplicates and b_no:
+    if prevent_duplicates and item_kind == "BILL" and b_no:
 
         existing = get_existing_bill_numbers()
 
@@ -7179,6 +7329,13 @@ def save_to_review_queue(candidate: dict[str, Any], prevent_duplicates: bool = T
 
                 "error": f"Duplicate rejected: Bill {b_no} already exists in database or review queue."
 
+            }
+    elif prevent_duplicates and item_kind == "RECEIPT" and r_no:
+        existing_r = get_existing_receipt_numbers()
+        if r_no in existing_r:
+            return {
+                "status": "DUPLICATE_REJECTED",
+                "error": f"Duplicate rejected: Receipt {r_no} already exists in database."
             }
 
     q = st.session_state.setdefault("bill_review_queue", [])
@@ -7195,12 +7352,14 @@ def save_to_review_queue(candidate: dict[str, Any], prevent_duplicates: bool = T
 
     candidate = dict(candidate)
     candidate["candidate_id"] = cid
+    candidate["item_kind"] = item_kind
     candidate["status"] = "REVIEW"
     if candidate.get("bill_month"):
         candidate["bill_month"] = _safe_norm_month(candidate["bill_month"])
 
     merged, _ = _merge_review_candidate_with_corrections(candidate, corrections=None, recalculate=False)
     merged["candidate_id"] = cid
+    merged["item_kind"] = item_kind
     merged["status"] = "REVIEW"
     db_row = _sync_review_queue_db_row(merged)
 
@@ -7214,15 +7373,17 @@ def save_to_review_queue(candidate: dict[str, Any], prevent_duplicates: bool = T
     else:
         q.append(db_row)
 
+    record_unposted_extraction_archive(db_row, "HELD", reason=str(db_row.get("exception_reason") or "Held for review"), actor="Extractor")
     invalidate_db_caches("review_queue")
 
-    log_audit_event("HELD_IN_REVIEW", f"Bill {db_row.get('bill_number')} held: {db_row.get('exception_reason')}", "CANDIDATE", cid, "HELD")
+    ident = r_no or b_no or db_row.get("source_filename") or cid
+    log_audit_event("HELD_IN_REVIEW", f"{item_kind} {ident} held: {db_row.get('exception_reason')}", item_kind, cid, "HELD")
 
-    return {"status": "SUCCESS", "candidate_id": cid}
+    return {"status": "SUCCESS", "candidate_id": cid, "item_kind": item_kind}
 
 
 def update_review_candidate(candidate_id: str, corrections: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Update any fields of a held bill in the Review Queue, recalculate formulas, and persist without posting yet."""
+    """Update any fields of a held bill or receipt in the Review Queue, recalculate formulas, and persist without posting yet."""
     queue_df = get_bill_review_queue()
     cand_row: dict[str, Any] = {}
     if not queue_df.empty and "candidate_id" in queue_df.columns:
@@ -7243,9 +7404,12 @@ def update_review_candidate(candidate_id: str, corrections: dict[str, Any] | Non
     merged, v_new = _merge_review_candidate_with_corrections(cand_row, corrections=corrections or {}, recalculate=True)
     merged["candidate_id"] = cand_row.get("candidate_id") or candidate_id
     merged["status"] = "REVIEW"
+    item_kind = str(merged.get("item_kind") or "BILL").upper()
 
     notes = str(merged.get("edit_notes") or "").strip()
-    if v_new.get("is_valid"):
+    if item_kind == "RECEIPT":
+        reason_msg = "Admin edited · Receipt details updated (Ready to Post)"
+    elif v_new.get("is_valid"):
         reason_msg = "Admin edited · All calculations balanced ✓ (Ready to Post)"
     elif v_new.get("mismatch_reason"):
         reason_msg = f"Admin edited · {v_new['mismatch_reason']}"
@@ -7272,15 +7436,74 @@ def update_review_candidate(candidate_id: str, corrections: dict[str, Any] | Non
     if not replaced:
         q.append(db_row)
 
+    ident = db_row.get("receipt_no") or db_row.get("bill_number") or db_row["candidate_id"]
+    record_unposted_extraction_archive(db_row, "EDITED", reason=notes or "Updated in review queue", actor=str(db_row.get("edited_by") or "Admin"))
     invalidate_db_caches("review_queue")
     log_audit_event(
         "HELD_DRAFT_EDITED",
-        f"Held Bill {db_row.get('bill_number')} modified in review queue ({notes or 'calculation fix'})",
-        "CANDIDATE",
+        f"Held {item_kind} {ident} modified in review queue ({notes or 'admin fix'})",
+        item_kind,
         db_row["candidate_id"],
         "EDITED",
     )
-    return {"status": "SUCCESS", "candidate": db_row, "verification": v_new, "message": f"Draft for Bill {db_row.get('bill_number')} updated and recalculated"}
+    return {"status": "SUCCESS", "candidate": db_row, "verification": v_new, "message": f"Draft for {item_kind.title()} {ident} updated cleanly"}
+
+
+def _post_review_receipt_candidate(candidate_id: str, cand: dict[str, Any]) -> dict[str, Any]:
+    """Validate and post a held Receipt candidate into `public.payment_receipts`."""
+    r_no = str(_pick_defined(cand, "receipt_no", "Receipt No") or "").strip()
+    if not r_no or r_no in ("—", "-"):
+        return {"status": "ERROR", "message": "Receipt Number cannot be blank when posting to payment receipts."}
+
+    cno = str(_pick_defined(cand, "consumer_no", "Consumer No", "consumer_account_no", "account_no", "Account NO") or "").strip()
+    if not cno or cno in ("—", "-"):
+        return {"status": "ERROR", "message": "Consumer Account No. cannot be blank when posting receipt."}
+
+    b_mo = _safe_norm_month(cand.get("bill_month") or "")
+    amt = _num(_pick_defined(cand, "amount_paid", "Amount Paid", "amount", "total_amount_payable"))
+    if amt <= 0:
+        return {"status": "ERROR", "message": "Amount Paid must be greater than zero when posting receipt."}
+
+    existing_rec = get_existing_receipt_numbers()
+    if r_no in existing_rec:
+        return {"status": "ERROR", "message": f"Duplicate receipt rejected: Receipt #{r_no} is already registered in payment receipts."}
+
+    rec_payload = {
+        "receipt_no": r_no,
+        "consumer_no": cno,
+        "account_no": str(_pick_defined(cand, "account_no", "Account NO") or cno).strip(),
+        "consumer_name": str(_pick_defined(cand, "consumer_name", "Consumer Name") or "SRTPL").strip(),
+        "collections_date": str(_pick_defined(cand, "collections_date", "Collections Date") or "").strip(),
+        "amount_paid": round(amt, 2),
+        "payment_type": str(_pick_defined(cand, "payment_type", "Payment Type") or "ONLINE").strip().upper(),
+        "transaction_id": str(_pick_defined(cand, "transaction_id", "Transaction ID") or "").strip(),
+        "bill_month": b_mo,
+        "category": str(_pick_defined(cand, "category", "Category") or "PUBLIC LIGHT").strip(),
+        "source_pdf": str(_pick_defined(cand, "source_filename", "source_pdf", "Source PDF") or "Review_Queue_Manual").strip(),
+    }
+
+    save_res = save_payment_receipt(rec_payload, prevent_duplicates=False)
+    if save_res.get("status") != "SUCCESS":
+        err_msg = save_res.get("cloud_error") or save_res.get("error") or "Failed to post receipt to Supabase payment_receipts"
+        return {"status": "ERROR", "message": str(err_msg)}
+
+    record_unposted_extraction_archive(
+        {**cand, **rec_payload, "item_kind": "RECEIPT", "amount": round(amt, 2)},
+        "POSTED",
+        reason=str(cand.get("edit_notes") or "Verified and posted receipt to payment_receipts"),
+        actor=str(cand.get("edited_by") or "Admin"),
+    )
+    _delete_review_queue_row_only(candidate_id)
+    invalidate_db_caches("review_queue", "receipts", "bills")
+    log_audit_event("RECEIPT_VERIFIED_AND_POSTED", f"Receipt {r_no} ({cno} {b_mo}, ₹{amt:,.2f}) posted from Review Queue", "RECEIPT", r_no, "POSTED")
+    return {
+        "status": "SUCCESS",
+        "item_kind": "RECEIPT",
+        "receipt_no": r_no,
+        "is_edited": bool(cand.get("is_edited", False)),
+        "payload": save_res.get("payload", rec_payload),
+        "message": f"Receipt {r_no} officially posted to payment register",
+    }
 
 
 def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -7289,7 +7512,7 @@ def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None =
 
     merges all raw_payload fields with operator corrections, re-audits formulas,
 
-    and posts candidate to official register.
+    and posts candidate (Bill or Receipt) to the official register.
 
     """
 
@@ -7315,6 +7538,11 @@ def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None =
 
     had_edits = bool(corrections) or bool(cand.get("is_edited"))
     cand, v_new = _merge_review_candidate_with_corrections(cand, corrections=corrections, recalculate=True)
+
+    if str(cand.get("item_kind") or "").upper() == "RECEIPT":
+        if had_edits:
+            cand["is_edited"] = True
+        return _post_review_receipt_candidate(candidate_id, cand)
 
     if had_edits:
         explicit_status = (corrections or {}).get("verification_status")
@@ -7344,7 +7572,7 @@ def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None =
 
     b_basis = str(cand.get("bill_basis", "ACTUAL")).strip().upper()
 
-    if not b_no:
+    if not b_no or b_no in ("—", "-"):
         return {"status": "ERROR", "message": "Bill Number cannot be blank when posting to official register."}
 
     # Duplicate check: active (non-voided) exact bill number or normalized consumer + month + ACTUAL
@@ -7406,51 +7634,43 @@ def verify_and_post_bill(candidate_id: str, corrections: dict[str, Any] | None =
         err_msg = save_res.get("cloud_error") or save_res.get("error") or "Failed to post bill to Supabase energy_bills"
         return {"status": "ERROR", "message": str(err_msg)}
 
-    # Remove from review queue
-    delete_held_draft(candidate_id)
+    record_unposted_extraction_archive(cand, "POSTED", reason=str(cand.get("edit_notes") or "Verified and posted to energy_bills"), actor=str(cand.get("edited_by") or "Admin"))
+    _delete_review_queue_row_only(candidate_id)
 
     invalidate_db_caches("review_queue", "bills")
 
     log_audit_event("BILL_VERIFIED_AND_POSTED", f"Bill {b_no} ({ac_no} {b_mo}) verified and posted to official register", "BILL", b_no, "POSTED")
 
-    return {"status": "SUCCESS", "bill_number": b_no, "is_edited": bool(cand.get("is_edited", False)), "payload": save_res.get("payload", cand), "verification": v_new, "message": f"Bill {b_no} officially verified and posted to register"}
+    return {"status": "SUCCESS", "item_kind": "BILL", "bill_number": b_no, "is_edited": bool(cand.get("is_edited", False)), "payload": save_res.get("payload", cand), "verification": v_new, "message": f"Bill {b_no} officially verified and posted to register"}
 
 
 
 
 
-def delete_held_draft(candidate_id: str) -> dict[str, Any]:
+def delete_held_draft(
+    candidate_id: str,
+    deleted_by: str = "Admin",
+    reason: str = "Deleted from Hold & Review Bucket",
+    archive: bool = True,
+) -> dict[str, Any]:
 
-    """Deletes an unposted draft from review queue with audit record."""
+    """Permanently archives an unposted draft in `bill_rejected_bucket` (`disposition_action='DELETED'`)
+    and `unposted_extraction_archive` before removing the active row from `bill_review_queue`.
+    """
+    archived_id = None
+    if archive:
+        res = move_to_rejected_bucket(
+            candidate_id,
+            reason=reason,
+            rejected_by=deleted_by,
+            notes="Archived permanently upon deletion from Hold & Review Bucket",
+            disposition_action="DELETED",
+        )
+        if res.get("status") == "SUCCESS":
+            archived_id = res.get("rejection_id")
+            return {"status": "SUCCESS", "candidate_id": candidate_id, "archived_rejection_id": archived_id, "disposition_action": "DELETED"}
 
-    client = get_supabase_client()
-
-    if client:
-
-        try:
-
-            client.table("bill_review_queue").delete().eq("candidate_id", candidate_id).execute()
-
-        except Exception:
-
-            pass
-
-
-
-    _IN_MEMORY_REVIEW_QUEUE.pop(candidate_id, None)
-
-    if "bill_review_queue" in st.session_state:
-
-        st.session_state["bill_review_queue"] = [
-
-            c for c in st.session_state["bill_review_queue"]
-
-            if c.get("candidate_id") != candidate_id
-
-        ]
-
-    invalidate_db_caches("review_queue")
-
+    _delete_review_queue_row_only(candidate_id)
     log_audit_event("HELD_DRAFT_DELETED", f"Candidate {candidate_id} removed from review queue", "CANDIDATE", candidate_id, "DELETED")
 
     return {"status": "SUCCESS", "candidate_id": candidate_id}
@@ -7522,11 +7742,13 @@ def move_to_rejected_bucket(
 
     rejected_by: str = "Operator",
 
-    notes: str = ""
+    notes: str = "",
+
+    disposition_action: str = "REJECTED",
 
 ) -> dict[str, Any]:
 
-    """Moves a held candidate from review queue into the durable rejected bucket."""
+    """Moves a held candidate (Bill or Receipt) from review queue into the durable rejected/deleted bucket and permanent archive."""
 
     queue_df = get_bill_review_queue()
 
@@ -7552,7 +7774,7 @@ def move_to_rejected_bucket(
 
         for c in st.session_state["bill_review_queue"]:
 
-            if c.get("candidate_id") == candidate_id:
+            if str(c.get("candidate_id")) == str(candidate_id):
 
                 target_dict = dict(c)
 
@@ -7568,17 +7790,22 @@ def move_to_rejected_bucket(
 
     rejection_id = _safe_uuid()
 
-    b_no = str(target_dict.get("bill_number") or target_dict.get("identifier") or "UNKNOWN").strip()
+    item_kind = str(target_dict.get("item_kind") or ("RECEIPT" if target_dict.get("receipt_no") and not target_dict.get("bill_number") else "BILL")).upper()
 
-    ac_no = str(target_dict.get("consumer_account_no") or target_dict.get("consumer") or "—").strip()
+    b_no = str(target_dict.get("bill_number") or target_dict.get("identifier") or ("" if item_kind == "RECEIPT" else "UNKNOWN")).strip()
+
+    r_no = str(target_dict.get("receipt_no") or "").strip()
+
+    ac_no = str(target_dict.get("consumer_account_no") or target_dict.get("consumer_no") or target_dict.get("consumer") or "—").strip()
 
     b_mo = str(target_dict.get("bill_month") or target_dict.get("month") or "—").strip()
 
-    amt = _clean_kpi_num(target_dict.get("amount") or target_dict.get("total_amount_payable"))
+    amt = _clean_kpi_num(target_dict.get("amount") or target_dict.get("amount_paid") or target_dict.get("total_amount_payable"))
 
     fname = str(target_dict.get("source_filename") or target_dict.get("file") or "Uploaded_Document.pdf").strip()
 
-
+    disp_act = str(disposition_action or "REJECTED").strip().upper()
+    now_iso = datetime.now(timezone.utc).isoformat()
 
     rej_record = {
 
@@ -7586,9 +7813,23 @@ def move_to_rejected_bucket(
 
         "candidate_id": str(candidate_id),
 
-        "bill_number": b_no,
+        "item_kind": item_kind,
+
+        "bill_number": b_no or r_no or "UNKNOWN",
+
+        "receipt_no": r_no or None,
 
         "consumer_account_no": ac_no,
+
+        "consumer_name": str(target_dict.get("consumer_name") or "") or None,
+
+        "payment_type": str(target_dict.get("payment_type") or "") or None,
+
+        "collections_date": str(target_dict.get("collections_date") or "") or None,
+
+        "transaction_id": str(target_dict.get("transaction_id") or "") or None,
+
+        "category": str(target_dict.get("category") or "") or None,
 
         "toll_plaza_id": str(target_dict.get("toll_plaza_id") or "") or None,
 
@@ -7608,7 +7849,13 @@ def move_to_rejected_bucket(
 
         "rejected_by": rejected_by,
 
-        "rejected_at": datetime.now(timezone.utc).isoformat(),
+        "rejected_at": now_iso,
+
+        "disposition_action": disp_act,
+
+        "deleted_by": rejected_by if disp_act == "DELETED" else None,
+
+        "deleted_at": now_iso if disp_act == "DELETED" else None,
 
         "raw_payload": _json_safe_value(target_dict.get("raw_payload") or target_dict),
 
@@ -7621,7 +7868,7 @@ def move_to_rejected_bucket(
     if client:
 
         cleaned_rej = dict(rej_record)
-        for _ in range(10):
+        for _ in range(12):
             try:
                 client.table("bill_rejected_bucket").upsert(cleaned_rej).execute()
                 break
@@ -7642,19 +7889,23 @@ def move_to_rejected_bucket(
 
     st.session_state["rejected_bills_bucket"].append(rej_record)
 
+    record_unposted_extraction_archive(
+        {**target_dict, **rej_record},
+        disp_act,
+        reason=reason,
+        actor=rejected_by,
+    )
 
-
-    # Remove from review queue
-
-    delete_held_draft(candidate_id)
-
-
+    # Remove from active review queue
+    _delete_review_queue_row_only(candidate_id)
 
     invalidate_db_caches("rejected_bucket", "review_queue")
 
-    log_audit_event("BILL_REJECTED_TO_BUCKET", f"Bill {b_no} ({ac_no} {b_mo}) moved to Rejected Bucket: {reason}", "BILL", b_no, "REJECTED")
+    ident = r_no or b_no or fname
+    evt_type = "HELD_DRAFT_DELETED" if disp_act == "DELETED" else "BILL_REJECTED_TO_BUCKET"
+    log_audit_event(evt_type, f"{item_kind} {ident} ({ac_no} {b_mo}) archived ({disp_act}): {reason}", item_kind, ident, disp_act)
 
-    return {"status": "SUCCESS", "rejection_id": rejection_id, "bill_number": b_no, "message": f"Bill {b_no} moved to Rejected Bucket"}
+    return {"status": "SUCCESS", "rejection_id": rejection_id, "bill_number": b_no, "receipt_no": r_no, "item_kind": item_kind, "disposition_action": disp_act, "message": f"{item_kind.title()} {ident} stored in permanent {disp_act.title()} Archive"}
 
 
 
@@ -7718,7 +7969,7 @@ def restore_rejected_bill(rejection_id: str) -> dict[str, Any]:
 
 
 
-    matches = rej_df[rej_df["rejection_id"] == rejection_id]
+    matches = rej_df[rej_df["rejection_id"].astype(str) == str(rejection_id)]
 
     if matches.empty:
 
@@ -7737,9 +7988,15 @@ def restore_rejected_bill(rejection_id: str) -> dict[str, Any]:
             raw_p = {}
     cand_data = dict(raw_p) if isinstance(raw_p, dict) else {}
 
+    item_kind = str(rej_item.get("item_kind") or cand_data.get("item_kind") or ("RECEIPT" if rej_item.get("receipt_no") else "BILL")).upper()
     cand_data["candidate_id"] = _safe_uuid(rej_item.get("candidate_id"))
-
+    cand_data["item_kind"] = item_kind
     cand_data["bill_number"] = rej_item.get("bill_number") or cand_data.get("bill_number")
+    if rej_item.get("receipt_no") or cand_data.get("receipt_no"):
+        cand_data["receipt_no"] = rej_item.get("receipt_no") or cand_data.get("receipt_no")
+    for k in ("payment_type", "collections_date", "transaction_id", "category", "consumer_name", "toll_plaza_id", "bill_type"):
+        if rej_item.get(k) and not cand_data.get(k):
+            cand_data[k] = rej_item.get(k)
 
     cand_data["consumer_account_no"] = rej_item.get("consumer_account_no") or cand_data.get("consumer_account_no")
 
@@ -7749,7 +8006,7 @@ def restore_rejected_bill(rejection_id: str) -> dict[str, Any]:
 
     cand_data["source_filename"] = rej_item.get("source_filename") or cand_data.get("source_filename")
 
-    cand_data["exception_reason"] = f"Restored from Rejected Bucket (Prior reason: {rej_item.get('rejection_reason')})"
+    cand_data["exception_reason"] = f"Restored from Permanent Archive ({rej_item.get('disposition_action') or 'REJECTED'}: {rej_item.get('rejection_reason')})"
 
     cand_data["status"] = "REVIEW"
 
@@ -7758,6 +8015,8 @@ def restore_rejected_bill(rejection_id: str) -> dict[str, Any]:
     # Put back into review queue
 
     save_to_review_queue(cand_data, prevent_duplicates=False)
+
+    record_unposted_extraction_archive(cand_data, "RESTORED", reason=f"Restored from archive {rejection_id}", actor="Admin")
 
 
 
@@ -8830,3 +9089,89 @@ def get_unbilled_consumers_for_month(bill_month: str) -> pd.DataFrame:
     unbilled["bill_month"] = norm_m
     unbilled["billing_status"] = "PENDING GENERATION"
     return unbilled
+
+
+def get_billed_unpaid_consumers(
+    bill_month: str = "ALL",
+    toll_plaza: str = "ALL",
+    bill_type: str = "ALL",
+    include_partial: bool = False,
+) -> list[dict[str, Any]]:
+    """Return consumer-number-wise & month-wise list of bills already generated whose payment is not yet done (or partial)."""
+    merged_df = get_merged_bill_receipt_reconciliation()
+    if merged_df.empty:
+        return []
+
+    consumers_df = get_all_consumer_accounts()
+    consumer_meta: dict[str, dict[str, Any]] = {}
+    if not consumers_df.empty and "consumer_account_no" in consumers_df.columns:
+        for c in consumers_df.to_dict(orient="records"):
+            ac_k = str(c.get("consumer_account_no") or "").strip()
+            if ac_k:
+                consumer_meta[ac_k] = c
+
+    target_mo = _safe_norm_month(bill_month) if bill_month and str(bill_month).strip().upper() != "ALL" else "ALL"
+    target_plaza = str(toll_plaza or "ALL").strip().upper()
+    target_type = str(bill_type or "ALL").strip().upper()
+    allowed_statuses = {"UNPAID", "PARTIAL"} if include_partial else {"UNPAID"}
+
+    def _month_sort_tuple(m: str) -> tuple[int, int]:
+        parts = _safe_norm_month(m).split("/")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return (int(parts[1]), int(parts[0]))
+        return (0, 0)
+
+    pending_rows: list[dict[str, Any]] = []
+    for row in merged_df.to_dict(orient="records"):
+        b_no = str(row.get("bill_number") or "").strip()
+        if not b_no or b_no in ("—", "-", "?"):
+            continue
+        p_stat = str(row.get("payment_status") or "").strip().upper()
+        if p_stat not in allowed_statuses:
+            continue
+        out_bal = round(_clean_kpi_num(row.get("outstanding_balance")), 2)
+        if out_bal <= 1.0:
+            continue
+
+        mo = _safe_norm_month(row.get("bill_month") or "")
+        plaza = str(row.get("toll_plaza_id") or "").strip().upper()
+        b_t = str(row.get("bill_type") or "").strip().upper()
+        ac = str(row.get("consumer_account_no") or "").strip()
+
+        if target_mo != "ALL" and mo != target_mo:
+            continue
+        if target_plaza != "ALL" and plaza != target_plaza:
+            continue
+        if target_type != "ALL" and b_t != target_type:
+            continue
+
+        meta = consumer_meta.get(ac, {})
+        pending_rows.append({
+            "consumer_account_no": ac,
+            "bill_month": mo or str(row.get("bill_month") or ""),
+            "bill_number": b_no,
+            "toll_plaza_id": plaza or str(meta.get("toll_plaza_id") or "TP01"),
+            "bill_type": b_t or str(meta.get("bill_type") or "LT"),
+            "consumer_scope": str(row.get("consumer_scope") or meta.get("consumer_scope") or "HIGHWAY"),
+            "asset_code": str(meta.get("asset_code") or "—"),
+            "location": str(meta.get("location") or row.get("office_name") or "—"),
+            "division_name": str(meta.get("division_name") or "SED"),
+            "bill_issue_date": str(row.get("bill_issue_date") or "—"),
+            "due_date": str(row.get("due_date") or "—"),
+            "rebate_date": str(row.get("rebate_date") or "—"),
+            "total_amount_payable": round(_clean_kpi_num(row.get("total_amount_payable")), 2),
+            "amount_paid": round(_clean_kpi_num(row.get("amount_paid")), 2),
+            "outstanding_balance": out_bal,
+            "payment_status": p_stat,
+            "receipt_no": str(row.get("receipt_no") or "").strip(),
+        })
+
+    pending_rows.sort(
+        key=lambda r: (
+            -_month_sort_tuple(r["bill_month"])[0],
+            -_month_sort_tuple(r["bill_month"])[1],
+            r["toll_plaza_id"],
+            r["consumer_account_no"],
+        )
+    )
+    return pending_rows

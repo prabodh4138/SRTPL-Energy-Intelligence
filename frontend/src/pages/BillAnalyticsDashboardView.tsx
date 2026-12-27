@@ -60,7 +60,10 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
   const [paymentStatus, setPaymentStatus] = useState('ALL');
 
   // Deep-dive subtab
-  const [detailTab, setDetailTab] = useState<'consumers' | 'risks' | 'clearance' | 'budgets' | 'audit'>('consumers');
+  const [detailTab, setDetailTab] = useState<'consumers' | 'unpaid' | 'risks' | 'clearance' | 'budgets' | 'audit'>('consumers');
+  const [unpaidMonthFilter, setUnpaidMonthFilter] = useState<string>('ALL');
+  const [unpaidMode, setUnpaidMode] = useState<'UNPAID' | 'ALL'>('UNPAID');
+  const [unpaidSearch, setUnpaidSearch] = useState<string>('');
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -124,6 +127,9 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
   const riskWatchlist: any[] = data?.risk_watchlist || [];
   const budgetVsActual: any[] = data?.budget_vs_actual || [];
   const monthClearance: any[] = data?.month_wise_clearance || [];
+  const billedUnpaidConsumers: any[] = data?.billed_unpaid_consumers || [];
+  const billedUnpaidSummary: any = data?.billed_unpaid_summary || {};
+  const billedUnpaidMonths: any[] = billedUnpaidSummary?.months || [];
   const auditEvents: any[] = data?.recent_audit_events || [];
 
   const totalChargeSum = chargeBreakdown.reduce((acc, c) => acc + (c.value || 0), 0) || 1;
@@ -629,6 +635,11 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
           <div className="flex flex-wrap gap-2 text-xs">
             {[
               { id: 'consumers', label: `Top Consumers (${topConsumers.length})`, icon: Users },
+              {
+                id: 'unpaid',
+                label: `Billed · Payment Pending (${billedUnpaidSummary.unpaid_count ?? billedUnpaidConsumers.length})`,
+                icon: AlertTriangle,
+              },
               { id: 'risks', label: `Rebate / DPS Watchlist (${riskWatchlist.length})`, icon: ShieldAlert },
               { id: 'clearance', label: `Month-Wise Clearance (${monthClearance.length})`, icon: CheckCircle2 },
               { id: 'budgets', label: `Budget vs Actual (${budgetVsActual.length})`, icon: TrendingUp },
@@ -690,6 +701,185 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
               </tbody>
             </table>
           )}
+
+          {detailTab === 'unpaid' && (() => {
+            const q = unpaidSearch.trim().toLowerCase();
+            const filteredUnpaid = billedUnpaidConsumers.filter((row) => {
+              if (unpaidMode === 'UNPAID' && row.payment_status !== 'UNPAID') return false;
+              if (unpaidMonthFilter !== 'ALL' && row.bill_month !== unpaidMonthFilter) return false;
+              if (!q) return true;
+              return (
+                String(row.consumer_account_no || '').toLowerCase().includes(q) ||
+                String(row.bill_number || '').toLowerCase().includes(q) ||
+                String(row.asset_code || '').toLowerCase().includes(q) ||
+                String(row.location || '').toLowerCase().includes(q) ||
+                String(row.toll_plaza_id || '').toLowerCase().includes(q)
+              );
+            });
+            const unpaidOnlySum = filteredUnpaid.reduce((acc, r) => acc + (Number(r.outstanding_balance) || 0), 0);
+
+            return (
+              <div className="space-y-3 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-rose-300 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                      Billed Done · Payment Not Done (Consumer No.-Wise)
+                    </h4>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Showing {filteredUnpaid.length} consumer bills totaling {fmtMoney(unpaidOnlySum)} pending settlement.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex rounded-xl bg-slate-950 border border-slate-800 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setUnpaidMode('UNPAID')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                          unpaidMode === 'UNPAID' ? 'bg-rose-500 text-slate-950 font-bold' : 'text-slate-400'
+                        }`}
+                      >
+                        No Payment (UNPAID)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setUnpaidMode('ALL')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                          unpaidMode === 'ALL' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-400'
+                        }`}
+                      >
+                        Include Partial Balances
+                      </button>
+                    </div>
+                    <input
+                      value={unpaidSearch}
+                      onChange={(e) => setUnpaidSearch(e.target.value)}
+                      placeholder="Search consumer no, bill #, location..."
+                      className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-200 placeholder-slate-500"
+                    />
+                    <a
+                      href={api.downloadBilledUnpaidUrl(
+                        unpaidMonthFilter,
+                        plaza,
+                        billType,
+                        unpaidMode === 'ALL',
+                        'xlsx'
+                      )}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 text-xs font-semibold inline-flex items-center gap-1"
+                    >
+                      <Download className="w-3.5 h-3.5" /> Export Excel
+                    </a>
+                  </div>
+                </div>
+
+                {/* Month Chips showing exactly which months have pending payments */}
+                {billedUnpaidMonths.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pb-1">
+                    <button
+                      type="button"
+                      onClick={() => setUnpaidMonthFilter('ALL')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold cursor-pointer ${
+                        unpaidMonthFilter === 'ALL'
+                          ? 'bg-sky-500 text-slate-950 font-bold'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      All Months ({billedUnpaidMonths.reduce((a, m) => a + (unpaidMode === 'UNPAID' ? m.unpaid_count : m.unpaid_count + m.partial_count), 0)})
+                    </button>
+                    {billedUnpaidMonths.map((m) => {
+                      const cnt = unpaidMode === 'UNPAID' ? m.unpaid_count : m.unpaid_count + m.partial_count;
+                      if (cnt <= 0) return null;
+                      return (
+                        <button
+                          key={m.bill_month}
+                          type="button"
+                          onClick={() => setUnpaidMonthFilter(m.bill_month)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold cursor-pointer ${
+                            unpaidMonthFilter === m.bill_month
+                              ? 'bg-sky-500 text-slate-950 font-bold'
+                              : 'bg-slate-800 text-amber-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          {m.bill_month}: {cnt}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="overflow-x-auto rounded-xl border border-slate-800">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-950/70 text-slate-400 uppercase text-[10px]">
+                      <tr>
+                        <th className="px-4 py-3">Bill Month</th>
+                        <th className="px-4 py-3">Consumer A/C No.</th>
+                        <th className="px-4 py-3">Asset / Location</th>
+                        <th className="px-4 py-3">Plaza / Feeder</th>
+                        <th className="px-4 py-3">Bill Number</th>
+                        <th className="px-4 py-3">Due / Issue Date</th>
+                        <th className="px-4 py-3 text-right">Billed (₹)</th>
+                        <th className="px-4 py-3 text-right">Paid (₹)</th>
+                        <th className="px-4 py-3 text-right">Pending Balance (₹)</th>
+                        <th className="px-4 py-3 text-center">Status</th>
+                        {onNavigateToCrud && <th className="px-4 py-3 text-right">Action</th>}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {filteredUnpaid.length === 0 ? (
+                        <tr>
+                          <td colSpan={onNavigateToCrud ? 11 : 10} className="px-4 py-8 text-center text-slate-500">
+                            No pending consumer bills match the selected month/status filters.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredUnpaid.map((row, idx) => (
+                          <tr key={`${row.bill_number}-${idx}`} className="hover:bg-slate-800/40">
+                            <td className="px-4 py-2.5 font-mono font-bold text-sky-400">{row.bill_month}</td>
+                            <td className="px-4 py-2.5 font-mono font-bold text-slate-100 select-all">{row.consumer_account_no}</td>
+                            <td className="px-4 py-2.5 text-slate-300">
+                              <div className="font-mono text-[11px] text-slate-400">{row.asset_code}</div>
+                              <div className="truncate max-w-[180px]">{row.location}</div>
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <span className="px-2 py-0.5 rounded bg-slate-800 text-emerald-400 font-mono text-[10px] mr-1">{row.toll_plaza_id}</span>
+                              <span className="px-2 py-0.5 rounded bg-slate-800 text-sky-400 font-mono text-[10px]">{row.bill_type}</span>
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-slate-300 select-all">{row.bill_number}</td>
+                            <td className="px-4 py-2.5 font-mono text-slate-400">{row.due_date !== '—' ? row.due_date : row.bill_issue_date}</td>
+                            <td className="px-4 py-2.5 text-right font-mono text-slate-200">{fmtMoney(row.total_amount_payable)}</td>
+                            <td className="px-4 py-2.5 text-right font-mono text-emerald-400">{fmtMoney(row.amount_paid)}</td>
+                            <td className="px-4 py-2.5 text-right font-mono font-bold text-rose-400">{fmtMoneyDec(row.outstanding_balance)}</td>
+                            <td className="px-4 py-2.5 text-center">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  row.payment_status === 'UNPAID'
+                                    ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                                    : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                }`}
+                              >
+                                {row.payment_status === 'UNPAID' ? 'NOT PAID' : 'PARTIAL'}
+                              </span>
+                            </td>
+                            {onNavigateToCrud && (
+                              <td className="px-4 py-2.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => onNavigateToCrud('receipts')}
+                                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-400 font-semibold cursor-pointer"
+                                >
+                                  Record Pay
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
 
           {detailTab === 'risks' && (
             <table className="w-full text-xs text-left">
@@ -756,6 +946,7 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
                   <th className="px-4 py-3 text-right">Bills Gen</th>
                   <th className="px-4 py-3 text-right">Unbilled Gap</th>
                   <th className="px-4 py-3 text-right">Paid Bills</th>
+                  <th className="px-4 py-3 text-right">Pending (No Pay)</th>
                   <th className="px-4 py-3 text-right">Billed (₹)</th>
                   <th className="px-4 py-3 text-right">Paid (₹)</th>
                   <th className="px-4 py-3 text-right">Profit (Rebate)</th>
@@ -771,6 +962,20 @@ export const BillAnalyticsDashboardView: React.FC<BillAnalyticsProps> = ({ onNav
                     <td className="px-4 py-3 text-right font-mono text-emerald-400 font-bold">{m.bills_generated}</td>
                     <td className="px-4 py-3 text-right font-mono text-amber-400">{m.bills_unbilled}</td>
                     <td className="px-4 py-3 text-right font-mono text-sky-400">{m.payment_done}</td>
+                    <td className="px-4 py-3 text-right font-mono">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUnpaidMonthFilter(m.bill_month);
+                          setUnpaidMode('ALL');
+                          setDetailTab('unpaid');
+                        }}
+                        className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 font-bold cursor-pointer"
+                        title={`View consumers billed in ${m.bill_month} whose payment is pending`}
+                      >
+                        {m.bills_pending || 0}
+                      </button>
+                    </td>
                     <td className="px-4 py-3 text-right font-mono text-slate-200">{fmtMoney(m.total_billed_amount)}</td>
                     <td className="px-4 py-3 text-right font-mono text-sky-300">{fmtMoney(m.total_paid_amount)}</td>
                     <td className="px-4 py-3 text-right font-mono text-emerald-400">{fmtMoney(m.company_profit_rs)}</td>

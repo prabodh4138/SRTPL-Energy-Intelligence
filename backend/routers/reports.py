@@ -27,6 +27,7 @@ from core.db_sync import (
     _ensure_official_register_columns,
     get_month_wise_bill_clearance_summary,
     get_unbilled_consumers_for_month,
+    get_billed_unpaid_consumers,
 )
 from backend.services.bill_analytics_service import _clean_records
 
@@ -451,6 +452,50 @@ def get_unbilled_consumers_api(bill_month: str):
     """Returns unbilled consumer accounts from 60 master roster for specified month."""
     df = get_unbilled_consumers_for_month(bill_month)
     return {"unbilled": _clean_records(df)}
+
+
+@router.get("/billed-unpaid-consumers")
+def get_billed_unpaid_consumers_api(
+    bill_month: str = "ALL",
+    toll_plaza: str = "ALL",
+    bill_type: str = "ALL",
+    include_partial: bool = False,
+    format: str = "json",
+):
+    """Returns consumer-number-wise & month-wise bills already generated where payment is pending (UNPAID or PARTIAL)."""
+    rows = get_billed_unpaid_consumers(
+        bill_month=bill_month,
+        toll_plaza=toll_plaza,
+        bill_type=bill_type,
+        include_partial=include_partial,
+    )
+    fmt = (format or "json").strip().lower()
+    if fmt == "json":
+        return {"count": len(rows), "items": rows}
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        df = pd.DataFrame(columns=[
+            "bill_month", "consumer_account_no", "bill_number", "toll_plaza_id",
+            "bill_type", "asset_code", "location", "total_amount_payable",
+            "amount_paid", "outstanding_balance", "payment_status", "due_date",
+        ])
+    safe_df = _sanitize_df_for_export(df)
+    if fmt == "csv":
+        csv_bytes = safe_df.to_csv(index=False).encode("utf-8-sig")
+        headers = {"Content-Disposition": 'attachment; filename="SRTPL_Billed_Payment_Pending_Consumer_Wise.csv"'}
+        return Response(content=csv_bytes, media_type="text/csv", headers=headers)
+
+    out = io.BytesIO()
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        safe_df.to_excel(writer, index=False, sheet_name="Billed_Unpaid_Consumers")
+    out.seek(0)
+    headers = {"Content-Disposition": 'attachment; filename="SRTPL_Billed_Payment_Pending_Consumer_Wise.xlsx"'}
+    return Response(
+        content=out.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=headers,
+    )
 
 
 @router.get("/download-month-wise-excel")

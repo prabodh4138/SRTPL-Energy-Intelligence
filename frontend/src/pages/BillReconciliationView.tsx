@@ -1394,7 +1394,11 @@ export const BillReconciliationView: React.FC = () => {
 
                                             candidate_id: cand.candidate_id!,
 
-                                            bill_number: cand.identifier || cand.payload?.['Bill Number'] || '',
+                                            item_kind: cand.item_kind || (cand.kind === 'Receipt' ? 'RECEIPT' : 'BILL'),
+
+                                            bill_number: cand.kind === 'Receipt' ? '' : (cand.identifier || cand.payload?.['Bill Number'] || ''),
+
+                                            receipt_no: cand.kind === 'Receipt' ? (cand.identifier || cand.payload?.['Receipt No'] || '') : undefined,
 
                                             consumer_account_no: cand.consumer || '',
 
@@ -1800,13 +1804,15 @@ export const BillReconciliationView: React.FC = () => {
 
                   <th className="px-6 py-3">Candidate ID</th>
 
+                  <th className="px-6 py-3">Kind</th>
+
                   <th className="px-6 py-3">Consumer A/C</th>
 
                   <th className="px-6 py-3">Month</th>
 
-                  <th className="px-6 py-3">Bill Number</th>
+                  <th className="px-6 py-3">Bill / Receipt #</th>
 
-                  <th className="px-6 py-3">Basis</th>
+                  <th className="px-6 py-3">Basis / File</th>
 
                   <th className="px-6 py-3">Amount</th>
 
@@ -1826,17 +1832,31 @@ export const BillReconciliationView: React.FC = () => {
 
                     <td className="px-6 py-3 font-semibold text-amber-400">{item.candidate_id}</td>
 
+                    <td className="px-6 py-3">
+
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-sans font-bold ${
+
+                        item.item_kind === 'RECEIPT' ? 'bg-indigo-500/20 text-indigo-300' : 'bg-amber-500/15 text-amber-300'
+
+                      }`}>
+
+                        {item.item_kind || 'BILL'}
+
+                      </span>
+
+                    </td>
+
                     <td className="px-6 py-3 text-sky-400 font-bold">{item.consumer_account_no}</td>
 
                     <td className="px-6 py-3 text-slate-400">{item.bill_month}</td>
 
-                    <td className="px-6 py-3 text-slate-300">{item.bill_number}</td>
+                    <td className="px-6 py-3 text-slate-300">{item.receipt_no || item.bill_number || '—'}</td>
 
                     <td className="px-6 py-3">
 
                       <span className="px-2 py-0.5 rounded bg-amber-950/40 text-amber-300 text-[10px]">
 
-                        {item.bill_basis}
+                        {item.item_kind === 'RECEIPT' ? (item.payment_type || 'RECEIPT') : item.bill_basis}
 
                       </span>
 
@@ -1906,7 +1926,7 @@ export const BillReconciliationView: React.FC = () => {
 
                   <tr>
 
-                    <td colSpan={8} className="px-6 py-8 text-center text-xs text-slate-500 font-sans">
+                    <td colSpan={9} className="px-6 py-8 text-center text-xs text-slate-500 font-sans">
 
                       Review queue is clear! No bills held for review.
 
@@ -2614,7 +2634,19 @@ export const BillReconciliationView: React.FC = () => {
                           </span>
                         </td>
                         <td className="py-3 px-3 text-center text-emerald-400 font-bold">{m.payment_done}</td>
-                        <td className="py-3 px-3 text-center text-rose-400 font-semibold">{m.bills_pending}</td>
+                        <td className="py-3 px-3 text-center">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedClearanceMonth(m.bill_month);
+                              setSelectedClearanceStatus('PENDING');
+                            }}
+                            className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 font-semibold cursor-pointer"
+                            title={`Show consumer-wise unpaid bills for ${m.bill_month}`}
+                          >
+                            {m.bills_pending}
+                          </button>
+                        </td>
                         <td className="py-3 px-4 text-right">₹{m.total_billed_amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
                         <td className="py-3 px-4 text-right text-emerald-400">₹{m.total_paid_amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
                         <td className="py-3 px-4 text-right text-rose-400 font-semibold">₹{m.total_outstanding_balance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
@@ -2792,13 +2824,19 @@ export const BillReconciliationView: React.FC = () => {
               </div>
             ) : (
               <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden shadow-xl">
-                <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
+                <div className="px-6 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-200">
                       Filtered Clearance Register ({filteredMerged.length} records)
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">Authoritative merged bill and receipt records with plain text numbers (no commas).</p>
                   </div>
+                  <a
+                    href={api.downloadBilledUnpaidUrl(selectedClearanceMonth, 'ALL', 'ALL', true, 'xlsx')}
+                    className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Export Billed · Payment Pending (Consumer-Wise)
+                  </a>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">

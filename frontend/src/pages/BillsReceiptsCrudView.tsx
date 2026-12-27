@@ -41,6 +41,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
   const [allocations, setAllocations] = useState<any[]>([]);
   const [reviewQueue, setReviewQueue] = useState<any[]>([]);
   const [rejectedBucket, setRejectedBucket] = useState<any[]>([]);
+  const [unpostedArchive, setUnpostedArchive] = useState<any[]>([]);
 
   // Filters & Selection
   const [search, setSearch] = useState('');
@@ -71,7 +72,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [regRes, mrgRes, rcpRes, conRes, budRes, alcRes, revRes, rejRes] = await Promise.all([
+      const [regRes, mrgRes, rcpRes, conRes, budRes, alcRes, revRes, rejRes, arcRes] = await Promise.all([
         api.getOfficialRegister().catch(() => ({ bills: [] })),
         api.getMergedReconciliation().catch(() => ({ records: [] })),
         api.getReceipts().catch(() => ({ receipts: [] })),
@@ -80,6 +81,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
         api.getAllocations().catch(() => ({ allocations: [] })),
         api.getReviewQueue().catch(() => ({ items: [] })),
         api.getRejectedBucket().catch(() => ({ items: [] })),
+        api.getUnpostedArchive(150).catch(() => ({ items: [] })),
       ]);
 
       // Overlay receipt-matched paid/outstanding onto official register rows
@@ -111,6 +113,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
       setAllocations(alcRes.allocations || []);
       setReviewQueue(revRes.items || []);
       setRejectedBucket(rejRes.items || []);
+      setUnpostedArchive(arcRes.items || []);
     } catch (e: any) {
       notify('error', e?.message || 'Error loading data from Supabase');
     } finally {
@@ -1080,7 +1083,8 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
             <table className="w-full text-xs text-left">
               <thead className="bg-slate-950/60 text-slate-400 uppercase text-[10px]">
                 <tr>
-                  <th className="px-4 py-2.5">Bill #</th>
+                  <th className="px-4 py-2.5">Type</th>
+                  <th className="px-4 py-2.5">Bill / Receipt #</th>
                   <th className="px-4 py-2.5">Consumer A/C</th>
                   <th className="px-4 py-2.5">Month / Basis</th>
                   <th className="px-4 py-2.5 text-right">Amount</th>
@@ -1091,16 +1095,29 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
               <tbody className="divide-y divide-slate-800/70">
                 {reviewQueue.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
-                      Review queue is clean — no held bills awaiting resolution.
+                    <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                      Review queue is clean — no held bills or receipts awaiting resolution.
                     </td>
                   </tr>
                 ) : (
                   reviewQueue.map((q) => (
                     <tr key={q.candidate_id}>
-                      <td className="px-4 py-2.5 font-mono font-bold text-slate-200">{q.bill_number}</td>
-                      <td className="px-4 py-2.5 font-mono text-slate-300">{q.consumer_account_no}</td>
-                      <td className="px-4 py-2.5 font-mono text-amber-300">{q.bill_month} · {q.bill_basis}</td>
+                      <td className="px-4 py-2.5">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            q.item_kind === 'RECEIPT' ? 'bg-indigo-500/20 text-indigo-300' : 'bg-amber-500/20 text-amber-300'
+                          }`}
+                        >
+                          {q.item_kind || 'BILL'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono font-bold text-slate-200">
+                        {q.receipt_no || q.bill_number || '—'}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-slate-300">{q.consumer_account_no || '—'}</td>
+                      <td className="px-4 py-2.5 font-mono text-amber-300">
+                        {q.bill_month || '—'} · {q.item_kind === 'RECEIPT' ? (q.payment_type || 'RECEIPT') : q.bill_basis}
+                      </td>
                       <td className="px-4 py-2.5 text-right font-mono">{fmtMoney(q.amount)}</td>
                       <td className="px-4 py-2.5 text-slate-400">{q.exception_reason}</td>
                       <td className="px-4 py-2.5 text-right space-x-1.5 whitespace-nowrap">
@@ -1115,7 +1132,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                           onClick={async () => {
                             try {
                               await api.postReviewCandidate(q.candidate_id, {});
-                              notify('success', `Verified & posted #${q.bill_number}`);
+                              notify('success', `Verified & posted #${q.receipt_no || q.bill_number}`);
                               loadAll();
                             } catch (err: any) {
                               notify('error', err?.message || 'Failed to post candidate');
@@ -1129,7 +1146,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                           onClick={async () => {
                             try {
                               await api.rejectReviewCandidate(q.candidate_id, q.exception_reason || 'Operator rejected');
-                              notify('success', `Moved #${q.bill_number} to Rejected Bucket.`);
+                              notify('success', `Moved #${q.receipt_no || q.bill_number} to Permanent Rejected Archive.`);
                               loadAll();
                             } catch (err: any) {
                               notify('error', err?.message || 'Failed to reject candidate');
@@ -1143,10 +1160,10 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                           onClick={async () => {
                             try {
                               await api.deleteReviewCandidate(q.candidate_id);
-                              notify('success', 'Draft deleted.');
+                              notify('success', 'Removed from Hold Queue & archived permanently in Supabase.');
                               loadAll();
                             } catch (err: any) {
-                              notify('error', err?.message || 'Failed to delete draft');
+                              notify('error', err?.message || 'Failed to archive deleted draft');
                             }
                           }}
                           className="px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-400 font-semibold cursor-pointer"
@@ -1161,17 +1178,41 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
             </table>
           </div>
 
-          {/* Rejected Bucket */}
+          {/* Rejected & Deleted Permanent Bucket */}
           {rejectedBucket.length > 0 && (
             <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-800 text-xs font-bold text-rose-400 uppercase">
-                Rejected Bills Bucket ({rejectedBucket.length})
+              <div className="px-4 py-3 border-b border-slate-800 text-xs font-bold text-rose-400 uppercase flex items-center justify-between">
+                <span>Permanent Rejected &amp; Deleted Extractions ({rejectedBucket.length})</span>
+                <span className="text-[10px] font-mono text-slate-400">Stored in Supabase · public.bill_rejected_bucket</span>
               </div>
               <table className="w-full text-xs text-left">
+                <thead className="bg-slate-950/60 text-slate-400 uppercase text-[10px]">
+                  <tr>
+                    <th className="px-4 py-2">Kind / Action</th>
+                    <th className="px-4 py-2">Bill / Receipt #</th>
+                    <th className="px-4 py-2">Consumer · Month</th>
+                    <th className="px-4 py-2">Reason</th>
+                    <th className="px-4 py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
                 <tbody className="divide-y divide-slate-800/70">
                   {rejectedBucket.map((r) => (
                     <tr key={r.rejection_id}>
-                      <td className="px-4 py-2.5 font-mono text-slate-200">{r.bill_number}</td>
+                      <td className="px-4 py-2.5 space-x-1">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 text-[10px] font-bold">
+                          {r.item_kind || 'BILL'}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            r.disposition_action === 'DELETED'
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          {r.disposition_action || 'REJECTED'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-slate-200">{r.receipt_no || r.bill_number}</td>
                       <td className="px-4 py-2.5 font-mono text-slate-400">{r.consumer_account_no} · {r.bill_month}</td>
                       <td className="px-4 py-2.5 text-rose-300">{r.rejection_reason || r.reason || '—'}</td>
                       <td className="px-4 py-2.5 text-right space-x-2">
@@ -1188,7 +1229,7 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                         <button
                           onClick={async () => {
                             await api.purgeRejectedCandidate(r.rejection_id);
-                            notify('success', 'Purged rejected item.');
+                            notify('success', 'Removed from working bucket (history retained in unposted_extraction_archive).');
                             loadAll();
                           }}
                           className="px-2 py-1 rounded bg-rose-500/20 text-rose-400 font-semibold cursor-pointer"
@@ -1200,6 +1241,53 @@ export const BillsReceiptsCrudView: React.FC<CrudProps> = ({ initialTab = 'bills
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {/* Immutable Extraction Disposition History */}
+          {unpostedArchive.length > 0 && (
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-800 text-xs font-bold text-slate-300 uppercase flex items-center justify-between">
+                <span>Permanent Unposted Extraction Audit History ({unpostedArchive.length})</span>
+                <span className="text-[10px] font-mono text-slate-500">public.unposted_extraction_archive</span>
+              </div>
+              <div className="max-h-64 overflow-y-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-950/60 text-slate-400 uppercase text-[10px]">
+                    <tr>
+                      <th className="px-4 py-2">Timestamp</th>
+                      <th className="px-4 py-2">Kind · Disposition</th>
+                      <th className="px-4 py-2">Doc #</th>
+                      <th className="px-4 py-2">Consumer · Month</th>
+                      <th className="px-4 py-2 text-right">Amount</th>
+                      <th className="px-4 py-2">Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {unpostedArchive.map((a) => (
+                      <tr key={a.archive_id}>
+                        <td className="px-4 py-2 font-mono text-[11px] text-slate-400">
+                          {String(a.created_at || '').slice(0, 19).replace('T', ' ')}
+                        </td>
+                        <td className="px-4 py-2 space-x-1">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 text-[10px] font-bold">
+                            {a.item_kind || 'BILL'}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 text-[10px] font-bold">
+                            {a.disposition_status}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2 font-mono text-slate-200">{a.receipt_no || a.bill_number || '—'}</td>
+                        <td className="px-4 py-2 font-mono text-slate-400">
+                          {a.consumer_account_no || '—'} · {a.bill_month || '—'}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono text-slate-200">{fmtMoney(a.amount)}</td>
+                        <td className="px-4 py-2 text-slate-400 truncate max-w-xs">{a.disposition_reason || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>

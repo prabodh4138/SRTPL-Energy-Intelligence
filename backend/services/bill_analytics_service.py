@@ -389,6 +389,9 @@ def compute_comprehensive_bill_analytics(
                     "toll_plaza_id": str(row.get("toll_plaza_id") or "").upper(),
                     "bill_type": str(row.get("bill_type") or "").upper(),
                     "consumer_scope": str(row.get("consumer_scope") or "").upper(),
+                    "asset_code": str(row.get("asset_code") or "—"),
+                    "location": str(row.get("location") or "—"),
+                    "division_name": str(row.get("division_name") or "SED"),
                 }
 
     filtered_receipts = receipts_df.copy() if not receipts_df.empty else pd.DataFrame()
@@ -688,6 +691,89 @@ def compute_comprehensive_bill_analytics(
                 })
         risk_bills.sort(key=lambda x: (x["rebate_loss"] + x["dps_rs"] + x["outstanding_balance"]), reverse=True)
 
+    # 8. Billed Done -> Payment Not Done (Consumer-No-Wise & Month-Wise)
+    billed_unpaid_consumers: list[dict[str, Any]] = []
+    unpaid_by_month: dict[str, dict[str, Any]] = {}
+    if not active_bills.empty:
+        for _, r in active_bills.iterrows():
+            r_dict = r.to_dict()
+            b_no = str(r_dict.get("bill_number") or "").strip()
+            if not b_no or b_no in ("—", "-", "?"):
+                continue
+            p_stat = str(r_dict.get("payment_status") or "UNPAID").strip().upper()
+            out_bal = round(_clean_kpi_num(r_dict.get("outstanding_balance"), 0.0), 2)
+            if p_stat not in ("UNPAID", "PARTIAL") and out_bal <= 1.0:
+                continue
+            if out_bal <= 1.0:
+                continue
+
+            ac_str = str(r_dict.get("consumer_account_no") or "").strip()
+            canon_mo = _canonical_month_label(r_dict.get("bill_month"))
+            meta = c_lookup.get(ac_str, {})
+            tot_pay = round(_clean_kpi_num(r_dict.get("total_amount_payable"), 0.0), 2)
+            paid_amt = round(_clean_kpi_num(r_dict.get("amount_paid"), 0.0), 2)
+            plz = str(r_dict.get("toll_plaza_id") or meta.get("toll_plaza_id") or "TP01").upper()
+            ft = str(r_dict.get("bill_type") or meta.get("bill_type") or "LT").upper()
+            item_row = {
+                "consumer_account_no": ac_str,
+                "bill_month": canon_mo or str(r_dict.get("bill_month") or "—"),
+                "bill_number": b_no,
+                "toll_plaza_id": plz,
+                "bill_type": ft,
+                "consumer_scope": str(r_dict.get("consumer_scope") or meta.get("consumer_scope") or "HIGHWAY"),
+                "asset_code": str(r_dict.get("asset_code") or meta.get("asset_code") or "—"),
+                "location": str(r_dict.get("location") or meta.get("location") or "—"),
+                "bill_issue_date": _text_or_dash(r_dict.get("bill_issue_date") or r_dict.get("Bill Issue Date")),
+                "due_date": _text_or_dash(r_dict.get("due_date") or r_dict.get("Due Date")),
+                "rebate_date": _text_or_dash(r_dict.get("rebate_date") or r_dict.get("Rebate Date")),
+                "total_amount_payable": tot_pay,
+                "amount_paid": paid_amt,
+                "outstanding_balance": out_bal,
+                "payment_status": "UNPAID" if paid_amt <= 0.0 else "PARTIAL",
+                "receipt_no": _text_or_dash(r_dict.get("receipt_no")),
+            }
+            billed_unpaid_consumers.append(item_row)
+
+            m_key = item_row["bill_month"]
+            bucket = unpaid_by_month.setdefault(m_key, {
+                "bill_month": m_key,
+                "unpaid_count": 0,
+                "partial_count": 0,
+                "unpaid_amount": 0.0,
+                "partial_amount": 0.0,
+                "total_outstanding": 0.0,
+            })
+            if item_row["payment_status"] == "UNPAID":
+                bucket["unpaid_count"] += 1
+                bucket["unpaid_amount"] = round(bucket["unpaid_amount"] + out_bal, 2)
+            else:
+                bucket["partial_count"] += 1
+                bucket["partial_amount"] = round(bucket["partial_amount"] + out_bal, 2)
+            bucket["total_outstanding"] = round(bucket["total_outstanding"] + out_bal, 2)
+
+        billed_unpaid_consumers.sort(
+            key=lambda x: (
+                -month_sort_key(x["bill_month"])[0],
+                -month_sort_key(x["bill_month"])[1],
+                x["payment_status"] != "UNPAID",
+                x["toll_plaza_id"],
+                x["consumer_account_no"],
+            )
+        )
+
+    billed_unpaid_months = sorted(
+        unpaid_by_month.values(),
+        key=lambda m: month_sort_key(m["bill_month"]),
+        reverse=True,
+    )
+    billed_unpaid_summary = {
+        "unpaid_count": sum(m["unpaid_count"] for m in billed_unpaid_months),
+        "partial_count": sum(m["partial_count"] for m in billed_unpaid_months),
+        "unpaid_amount": round(sum(m["unpaid_amount"] for m in billed_unpaid_months), 2),
+        "partial_amount": round(sum(m["partial_amount"] for m in billed_unpaid_months), 2),
+        "months": billed_unpaid_months,
+    }
+
     filtered_audit_df = _filter_audit_events(
         audit_df, active_bills, filtered_receipts,
         toll_plaza, bill_type, bill_month, consumer_scope, payment_status,
@@ -746,5 +832,7 @@ def compute_comprehensive_bill_analytics(
         "budget_vs_actual": _clean_records(filtered_budget_df),
         "rebate_performance": _clean_records(filtered_rebate_df),
         "month_wise_clearance": _clean_records(monthwise_df),
+        "billed_unpaid_consumers": billed_unpaid_consumers,
+        "billed_unpaid_summary": billed_unpaid_summary,
         "recent_audit_events": _clean_records(filtered_audit_df, limit=20),
     }

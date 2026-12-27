@@ -395,3 +395,218 @@ def test_review_queue_post_failure_returns_400_and_keeps_held_draft():
             assert cid in db_sync._IN_MEMORY_REVIEW_QUEUE
     finally:
         db_sync._IN_MEMORY_REVIEW_QUEUE.pop(cid, None)
+
+
+def test_unposted_receipt_extraction_hold_edit_post_and_archive_mocked():
+    """Verify failed/incomplete bill & receipt extractions go to Hold & Review Queue, and held receipts can be edited and posted."""
+    from core import db_sync
+    from backend.routers import bills as bills_router
+
+    client = TestClient(app)
+    created_cids: list[str] = []
+    saved_receipts: list[dict] = []
+
+    def _fake_save_receipt(rec, prevent_duplicates=False):
+        saved_receipts.append(dict(rec))
+        return {"status": "SUCCESS", "cloud_synced": True, "payload": rec}
+
+    prev_archive_len = len(db_sync._IN_MEMORY_UNPOSTED_ARCHIVE)
+    try:
+        with patch.object(db_sync, "get_supabase_client", return_value=None), \
+             patch.object(db_sync, "get_existing_receipt_numbers", return_value=set()), \
+             patch.object(db_sync, "save_payment_receipt", side_effect=_fake_save_receipt), \
+             patch.object(bills_router, "save_payment_receipt", side_effect=_fake_save_receipt), \
+             patch.object(db_sync, "log_audit_event"), \
+             patch.object(bills_router, "log_audit_event"):
+
+            stats = {"verified": 0, "review": 0, "duplicates_rejected": 0, "failed": 0}
+            # 1. Incomplete receipt extraction (missing receipt number and zero amount) -> Hold & Review Queue
+            res_inc = bills_router._process_candidate(
+                {
+                    "idx": 1,
+                    "file": "broken_receipt.pdf",
+                    "kind": "Receipt",
+                    "consumer": "—",
+                    "month": "09/2026",
+                    "identifier": "RCP-1",
+                    "receipt_no_missing": True,
+                    "amount": 0.0,
+                    "payload": {"source_pdf": "broken_receipt.pdf", "bill_month": "09/2026"},
+                    "is_receipt": True,
+                    "error": None,
+                },
+                existing_bills=set(),
+                existing_receipts=set(),
+                seen_bills_in_batch=set(),
+                seen_receipts_in_batch=set(),
+                stats=stats,
+            )
+            assert res_inc["result"] == "REVIEW"
+            assert res_inc["item_kind"] == "RECEIPT"
+            cid_rcp = res_inc["candidate_id"]
+            assert cid_rcp
+            created_cids.append(cid_rcp)
+
+            # 2. Failed bill extraction (PDF error) -> Hold & Review Queue instead of dropping
+            res_err = bills_router._process_candidate(
+                {
+                    "idx": 2,
+                    "file": "corrupt_bill.pdf",
+                    "kind": "Bill",
+                    "consumer": "—",
+                    "month": "—",
+                    "identifier": "BILL-2",
+                    "bill_no_missing": True,
+                    "amount": 0.0,
+                    "basis": "ACTUAL",
+                    "payload": {},
+                    "is_receipt": False,
+                    "error": "Unreadable PDF stream",
+                },
+                existing_bills=set(),
+                existing_receipts=set(),
+                seen_bills_in_batch=set(),
+                seen_receipts_in_batch=set(),
+                stats=stats,
+            )
+            assert res_err["result"] == "REVIEW"
+            assert res_err["item_kind"] == "BILL"
+            created_cids.append(res_err["candidate_id"])
+
+            # 3. Admin edits held receipt & posts cleanly
+            r_put = client.put(f"/api/bills/review-queue/{cid_rcp}", json={
+                "corrections": {
+                    "item_kind": "RECEIPT",
+                    "receipt_no": "RCP-FIXED-505",
+                    "consumer_no": "416000000110",
+                    "bill_month": "Sep 2026",
+                    "amount_paid": 24500.0,
+                    "payment_type": "neft",
+                    "edit_notes": "Filled missing receipt number and amount",
+                }
+            })
+            assert r_put.status_code == 200
+            cand = r_put.json()["candidate"]
+            assert cand["item_kind"] == "RECEIPT"
+            assert cand["receipt_no"] == "RCP-FIXED-505"
+            assert cand["bill_month"] == "09/2026"
+            assert cand["amount"] == 24500.0
+
+            r_post = client.post(f"/api/bills/review-queue/{cid_rcp}/verify-and-post", json={"corrections": {}})
+            assert r_post.status_code == 200
+            assert r_post.json()["item_kind"] == "RECEIPT"
+            assert r_post.json()["receipt_no"] == "RCP-FIXED-505"
+            assert len(saved_receipts) == 1
+            assert saved_receipts[0]["receipt_no"] == "RCP-FIXED-505"
+            assert saved_receipts[0]["payment_type"] == "NEFT"
+            assert cid_rcp not in db_sync._IN_MEMORY_REVIEW_QUEUE
+
+            # Permanent unposted archive recorded HELD, EDITED, and POSTED events
+            r_arc = client.get("/api/bills/unposted-archive")
+            assert r_arc.status_code == 200
+            statuses = {a["disposition_status"] for a in r_arc.json()["items"] if a.get("candidate_id") == cid_rcp}
+            assert {"HELD", "EDITED", "POSTED"}.issubset(statuses)
+    finally:
+        for cid in created_cids:
+            db_sync._IN_MEMORY_REVIEW_QUEUE.pop(cid, None)
+        del db_sync._IN_MEMORY_UNPOSTED_ARCHIVE[: max(0, len(db_sync._IN_MEMORY_UNPOSTED_ARCHIVE) - prev_archive_len)]
+
+
+def test_review_delete_and_reject_archive_permanently_and_restore_mocked():
+    """Deleting or rejecting from Review Queue permanently archives into bill_rejected_bucket & unposted_extraction_archive."""
+    import uuid
+    from core import db_sync
+
+    client = TestClient(app)
+    cid_del = str(uuid.uuid4())
+    cid_rej = str(uuid.uuid4())
+    created_rej_ids: list[str] = []
+    prev_archive_len = len(db_sync._IN_MEMORY_UNPOSTED_ARCHIVE)
+
+    db_sync._IN_MEMORY_REVIEW_QUEUE[cid_del] = {
+        "candidate_id": cid_del,
+        "item_kind": "RECEIPT",
+        "receipt_no": "RCP-DEL-1",
+        "consumer_account_no": "416000000110",
+        "bill_month": "09/2026",
+        "amount": 1500.0,
+        "status": "REVIEW",
+        "exception_reason": "Duplicate manual upload",
+    }
+    db_sync._IN_MEMORY_REVIEW_QUEUE[cid_rej] = {
+        "candidate_id": cid_rej,
+        "item_kind": "BILL",
+        "bill_number": "BILL-REJ-2",
+        "consumer_account_no": "812001070019",
+        "bill_month": "08/2026",
+        "amount": 18454.0,
+        "status": "REVIEW",
+        "exception_reason": "Corrupt PDF page",
+    }
+
+    try:
+        with patch.object(db_sync, "get_supabase_client", return_value=None), \
+             patch.object(db_sync, "log_audit_event"):
+            r_del = client.post(f"/api/bills/review-queue/{cid_del}/delete")
+            assert r_del.status_code == 200
+            del_body = r_del.json()
+            assert del_body["disposition_action"] == "DELETED"
+            assert del_body["archived_rejection_id"]
+            created_rej_ids.append(del_body["archived_rejection_id"])
+            assert cid_del not in db_sync._IN_MEMORY_REVIEW_QUEUE
+
+            r_rej = client.post(f"/api/bills/review-queue/{cid_rej}/reject", json={"reason": "Invalid tariff scan"})
+            assert r_rej.status_code == 200
+            rej_body = r_rej.json()
+            assert rej_body["disposition_action"] == "REJECTED"
+            created_rej_ids.append(rej_body["rejection_id"])
+            assert cid_rej not in db_sync._IN_MEMORY_REVIEW_QUEUE
+
+            # Both appear permanently in Rejected/Deleted bucket with disposition_action & can be restored
+            r_bucket = client.get("/api/bills/rejected-bucket")
+            assert r_bucket.status_code == 200
+            actions_by_id = {x["rejection_id"]: x["disposition_action"] for x in r_bucket.json()["items"]}
+            assert actions_by_id[del_body["archived_rejection_id"]] == "DELETED"
+            assert actions_by_id[rej_body["rejection_id"]] == "REJECTED"
+
+            # Restore receipt back to review queue preserves item_kind='RECEIPT'
+            r_res = client.post(f"/api/bills/rejected-bucket/{del_body['archived_rejection_id']}/restore")
+            assert r_res.status_code == 200
+            assert cid_del in db_sync._IN_MEMORY_REVIEW_QUEUE
+            assert db_sync._IN_MEMORY_REVIEW_QUEUE[cid_del]["item_kind"] == "RECEIPT"
+    finally:
+        db_sync._IN_MEMORY_REVIEW_QUEUE.pop(cid_del, None)
+        db_sync._IN_MEMORY_REVIEW_QUEUE.pop(cid_rej, None)
+        for rid in created_rej_ids:
+            db_sync._IN_MEMORY_REJECTED_BILLS.pop(rid, None)
+        del db_sync._IN_MEMORY_UNPOSTED_ARCHIVE[: max(0, len(db_sync._IN_MEMORY_UNPOSTED_ARCHIVE) - prev_archive_len)]
+
+
+def test_billed_unpaid_consumers_endpoint_and_analytics_field():
+    """Verify consumer-no-wise & month-wise 'billed done, payment not done' data in both reports API and analytics payload."""
+    client = TestClient(app)
+
+    # 1. Reports endpoint (JSON & CSV)
+    r_json = client.get("/api/reports/billed-unpaid-consumers")
+    assert r_json.status_code == 200
+    body = r_json.json()
+    assert body["count"] > 0
+    first = body["items"][0]
+    assert first["consumer_account_no"]
+    assert first["bill_month"]
+    assert first["bill_number"]
+    assert first["payment_status"] == "UNPAID"
+    assert first["outstanding_balance"] > 1.0
+
+    r_csv = client.get("/api/reports/billed-unpaid-consumers?bill_month=10/2026&format=csv")
+    assert r_csv.status_code == 200
+    assert "consumer_account_no" in r_csv.text
+
+    # 2. Analytics payload includes billed_unpaid_consumers & billed_unpaid_summary
+    r_ana = client.get("/api/bills/analytics")
+    assert r_ana.status_code == 200
+    ana = r_ana.json()
+    assert "billed_unpaid_consumers" in ana
+    assert "billed_unpaid_summary" in ana
+    assert ana["billed_unpaid_summary"]["unpaid_count"] > 0
+    assert len(ana["billed_unpaid_summary"]["months"]) > 0

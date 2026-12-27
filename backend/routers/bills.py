@@ -41,6 +41,7 @@ from core.db_sync import (
     verify_and_post_bill,
     void_posted_bill,
     delete_held_draft,
+    get_unposted_extraction_archive,
     _CORRECTION_TO_RAW_ALIASES,
     _merge_review_candidate_with_corrections,
     _pick_defined,
@@ -130,13 +131,16 @@ def _extract_single_item(item_tuple: tuple[int, Any]) -> dict[str, Any]:
             stream_receipt = io.BytesIO(raw_bytes)
             stream_receipt.name = fname
             rec = extract_energy_receipt_data(stream_receipt, fname, extracted_text=extracted_text)
-            rec_no = str(rec.get("receipt_no") or rec.get("Receipt No") or f"RCP-{idx}").strip()
+            raw_rec_no = str(rec.get("receipt_no") or rec.get("Receipt No") or "").strip()
+            rec_no = raw_rec_no or f"RCP-{idx}"
             amt = _clean_kpi_num(rec.get("amount_paid") or rec.get("Amount Paid") or rec.get("amount"))
-            consumer = str(rec.get("consumer_no") or rec.get("Consumer No") or rec.get("account_no") or rec.get("Account NO") or "—").strip()
-            month = str(rec.get("bill_month") or rec.get("Bill Month") or "—").strip()
+            raw_consumer = str(rec.get("consumer_no") or rec.get("Consumer No") or rec.get("account_no") or rec.get("Account NO") or "").strip()
+            consumer = raw_consumer or "—"
+            raw_month = str(rec.get("bill_month") or rec.get("Bill Month") or "").strip()
+            month = normalize_bill_month(raw_month) if raw_month else "—"
 
             # Ensure all required snake_case database columns exist in payload
-            rec["receipt_no"] = rec_no
+            rec["receipt_no"] = raw_rec_no or rec_no
             rec["consumer_no"] = str(rec.get("consumer_no") or rec.get("Consumer No") or "")
             rec["account_no"] = str(rec.get("account_no") or rec.get("Account NO") or "")
             rec["consumer_name"] = str(rec.get("consumer_name") or rec.get("Consumer Name") or "")
@@ -144,7 +148,7 @@ def _extract_single_item(item_tuple: tuple[int, Any]) -> dict[str, Any]:
             rec["amount_paid"] = amt
             rec["payment_type"] = str(rec.get("payment_type") or rec.get("Payment Type") or "")
             rec["transaction_id"] = str(rec.get("transaction_id") or rec.get("Transaction ID") or "")
-            rec["bill_month"] = month
+            rec["bill_month"] = month if month != "—" else ""
             rec["category"] = str(rec.get("category") or rec.get("Category") or "")
             rec["office_name"] = str(rec.get("office_name") or rec.get("Office Name") or "")
             rec["source_pdf"] = fname
@@ -156,6 +160,7 @@ def _extract_single_item(item_tuple: tuple[int, Any]) -> dict[str, Any]:
                 "consumer": consumer,
                 "month": month,
                 "identifier": rec_no,
+                "receipt_no_missing": not bool(raw_rec_no),
                 "amount": amt,
                 "payload": rec,
                 "is_receipt": True,
@@ -169,6 +174,7 @@ def _extract_single_item(item_tuple: tuple[int, Any]) -> dict[str, Any]:
                 "consumer": "—",
                 "month": "—",
                 "identifier": f"RCP-{idx}",
+                "receipt_no_missing": True,
                 "amount": 0.0,
                 "payload": {},
                 "is_receipt": True,
@@ -202,7 +208,8 @@ def _extract_single_item(item_tuple: tuple[int, Any]) -> dict[str, Any]:
         bill_dict["Current Total Check"] = "MATCH ✓" if v_res.get("match_current_total") else "MISMATCH ⚠️"
         bill_dict["Audit Verdict"] = v_res.get("audit_status", "AUDIT REQUIRED ⚠️")
 
-        b_no = str(bill_dict.get("Bill Number") or bill_dict.get("bill_number") or f"BILL-{idx}").strip()
+        raw_bill_no = str(bill_dict.get("Bill Number") or bill_dict.get("bill_number") or "").strip()
+        b_no = raw_bill_no or f"BILL-{idx}"
         ac_no = str(bill_dict.get("Consumer A/c No.") or bill_dict.get("consumer_account_no") or "—").strip()
         b_mo = str(bill_dict.get("Bill Month") or bill_dict.get("bill_month") or "—").strip()
         amt = _clean_kpi_num(
@@ -220,6 +227,7 @@ def _extract_single_item(item_tuple: tuple[int, Any]) -> dict[str, Any]:
             "consumer": ac_no,
             "month": b_mo,
             "identifier": b_no,
+            "bill_no_missing": not bool(raw_bill_no),
             "amount": amt,
             "basis": b_basis,
             "verifier_result": v_res,
@@ -235,6 +243,7 @@ def _extract_single_item(item_tuple: tuple[int, Any]) -> dict[str, Any]:
             "consumer": "—",
             "month": "—",
             "identifier": f"BILL-{idx}",
+            "bill_no_missing": True,
             "amount": 0.0,
             "basis": "UNKNOWN",
             "verifier_result": {},
@@ -252,21 +261,41 @@ def _process_candidate(
     seen_receipts_in_batch: set[str],
     stats: dict[str, int],
 ) -> dict[str, Any]:
-    """Applies duplicate checks, validates formulas, and saves structured metadata (NO PDF files in DB)."""
+    """Applies duplicate checks, validates formulas, and saves unposted items permanently into Hold & Review Bucket (NO PDF bytes in DB)."""
     fname = item["file"]
     is_receipt = item["is_receipt"]
     err = item["error"]
 
     if err:
-        stats["failed"] += 1
+        item_kind = "RECEIPT" if is_receipt else "BILL"
+        hold_payload: dict[str, Any] = {
+            "item_kind": item_kind,
+            "consumer_account_no": "" if item["consumer"] in ("—", "-") else item["consumer"],
+            "bill_month": "" if item["month"] in ("—", "-") else item["month"],
+            "bill_basis": item.get("basis", "ACTUAL"),
+            "amount": 0.0,
+            "exception_reason": f"{item['kind']} extraction failed: {err}",
+            "hold_reason_code": "EXTRACTION_FAILED",
+            "source_filename": fname,
+            "raw_payload": {"error": str(err), "source_filename": fname, "item_kind": item_kind},
+        }
+        if is_receipt:
+            hold_payload["receipt_no"] = item.get("identifier") if not item.get("receipt_no_missing") else ""
+        else:
+            hold_payload["bill_number"] = item.get("identifier") if not item.get("bill_no_missing") else ""
+        rev_res = save_to_review_queue(hold_payload, prevent_duplicates=False)
+        stats["review"] += 1
         return {
             "file": fname,
             "kind": item["kind"],
+            "item_kind": item_kind,
             "consumer": item["consumer"],
             "month": item["month"],
-            "detail": f"Extraction Failed: {err}",
+            "identifier": item.get("identifier"),
+            "candidate_id": rev_res.get("candidate_id"),
+            "detail": f"Extraction Failed ({err}) · Held in Review Queue",
             "amount": 0.0,
-            "result": "FAILED",
+            "result": "REVIEW",
             "payload": {},
         }
 
@@ -274,38 +303,126 @@ def _process_candidate(
         rec_no = item["identifier"]
         rec = item["payload"]
         amt = item["amount"]
+        consumer = item["consumer"]
+        month = item["month"]
 
         # Ensure NO raw file bytes in database
         rec.pop("raw_bytes", None)
         rec.pop("content", None)
 
-        if rec_no in existing_receipts or rec_no in seen_receipts_in_batch:
+        if not item.get("receipt_no_missing") and (rec_no in existing_receipts or rec_no in seen_receipts_in_batch):
             stats["duplicates_rejected"] += 1
             log_audit_event("DUPLICATE_REJECTED", f"Receipt {rec_no} rejected as duplicate", "RECEIPT", rec_no, "REJECTED")
             return {
                 "file": fname,
                 "kind": "Receipt",
-                "consumer": item["consumer"],
-                "month": item["month"],
+                "item_kind": "RECEIPT",
+                "consumer": consumer,
+                "month": month,
                 "detail": f"DUPLICATE REJECTED · Receipt #{rec_no} already exists in database",
                 "amount": amt,
                 "result": "DUPLICATE_REJECTED",
                 "payload": rec,
             }
-        else:
-            seen_receipts_in_batch.add(rec_no)
-            save_payment_receipt(rec, prevent_duplicates=False)
-            stats["verified"] += 1
+
+        # Validate receipt completeness before auto-posting; hold any incomplete receipt in Review Bucket
+        missing_reasons = []
+        if item.get("receipt_no_missing") or not rec_no or rec_no in ("—", "-"):
+            missing_reasons.append("Receipt No. missing")
+        if not consumer or consumer in ("—", "-", "UNKNOWN"):
+            missing_reasons.append("Consumer A/C No. missing")
+        if amt <= 0:
+            missing_reasons.append("Amount Paid <= 0")
+        if not month or month in ("—", "-", "UNKNOWN"):
+            missing_reasons.append("Bill Month missing")
+
+        clean_rec = {k: v for k, v in rec.items() if not isinstance(v, (bytes, bytearray))}
+        if missing_reasons:
+            reason_str = f"Incomplete receipt extraction: {', '.join(missing_reasons)}"
+            rev_res = save_to_review_queue({
+                "item_kind": "RECEIPT",
+                "receipt_no": "" if item.get("receipt_no_missing") else rec_no,
+                "consumer_account_no": "" if consumer in ("—", "-") else consumer,
+                "consumer_no": "" if consumer in ("—", "-") else consumer,
+                "account_no": rec.get("account_no") or ("" if consumer in ("—", "-") else consumer),
+                "consumer_name": rec.get("consumer_name") or "",
+                "payment_type": rec.get("payment_type") or "",
+                "collections_date": rec.get("collections_date") or "",
+                "transaction_id": rec.get("transaction_id") or "",
+                "category": rec.get("category") or "",
+                "bill_month": "" if month in ("—", "-") else month,
+                "amount": amt,
+                "amount_paid": amt,
+                "exception_reason": reason_str,
+                "hold_reason_code": "RECEIPT_INCOMPLETE_HOLD",
+                "source_filename": fname,
+                "raw_payload": clean_rec,
+            }, prevent_duplicates=False)
+            stats["review"] += 1
             return {
                 "file": fname,
                 "kind": "Receipt",
-                "consumer": item["consumer"],
-                "month": item["month"],
-                "detail": f"Receipt {rec_no} Registered",
+                "item_kind": "RECEIPT",
+                "consumer": consumer,
+                "month": month,
+                "identifier": rec_no,
+                "candidate_id": rev_res.get("candidate_id"),
+                "detail": f"HOLD · {reason_str}",
                 "amount": amt,
-                "result": "EXTRACTED",
+                "result": "REVIEW",
                 "payload": rec,
             }
+
+        seen_receipts_in_batch.add(rec_no)
+        save_res = save_payment_receipt(rec, prevent_duplicates=False)
+        if save_res.get("status") != "SUCCESS":
+            err_detail = save_res.get("cloud_error") or save_res.get("error") or "Failed to post receipt to Supabase"
+            rev_res = save_to_review_queue({
+                "item_kind": "RECEIPT",
+                "receipt_no": rec_no,
+                "consumer_account_no": consumer,
+                "consumer_no": consumer,
+                "account_no": rec.get("account_no") or consumer,
+                "consumer_name": rec.get("consumer_name") or "",
+                "payment_type": rec.get("payment_type") or "",
+                "collections_date": rec.get("collections_date") or "",
+                "transaction_id": rec.get("transaction_id") or "",
+                "category": rec.get("category") or "",
+                "bill_month": month,
+                "amount": amt,
+                "amount_paid": amt,
+                "exception_reason": f"DB post hold: {err_detail}",
+                "hold_reason_code": "DB_POST_FAILED",
+                "source_filename": fname,
+                "raw_payload": clean_rec,
+            }, prevent_duplicates=False)
+            stats["review"] += 1
+            return {
+                "file": fname,
+                "kind": "Receipt",
+                "item_kind": "RECEIPT",
+                "consumer": consumer,
+                "month": month,
+                "identifier": rec_no,
+                "candidate_id": rev_res.get("candidate_id"),
+                "detail": f"HOLD · Receipt not posted ({err_detail})",
+                "amount": amt,
+                "result": "REVIEW",
+                "payload": rec,
+            }
+
+        stats["verified"] += 1
+        return {
+            "file": fname,
+            "kind": "Receipt",
+            "item_kind": "RECEIPT",
+            "consumer": consumer,
+            "month": month,
+            "detail": f"Receipt {rec_no} Registered",
+            "amount": amt,
+            "result": "EXTRACTED",
+            "payload": rec,
+        }
     else:
         b_no = item["identifier"]
         ac_no = item["consumer"]
@@ -320,12 +437,13 @@ def _process_candidate(
         bill_dict.pop("content", None)
         bill_dict.pop("raw_content", None)
 
-        if b_no in existing_bills or b_no in seen_bills_in_batch:
+        if not item.get("bill_no_missing") and (b_no in existing_bills or b_no in seen_bills_in_batch):
             stats["duplicates_rejected"] += 1
             log_audit_event("DUPLICATE_REJECTED", f"Bill {b_no} ({b_mo}, A/C {ac_no}) rejected as duplicate", "BILL", b_no, "REJECTED")
             return {
                 "file": fname,
                 "kind": "Bill",
+                "item_kind": "BILL",
                 "consumer": ac_no,
                 "month": b_mo,
                 "detail": f"DUPLICATE REJECTED · Bill #{b_no} ({b_mo}, A/C {ac_no}) already registered in database",
@@ -334,11 +452,51 @@ def _process_candidate(
                 "payload": bill_dict,
             }
         else:
-            seen_bills_in_batch.add(b_no)
+            if not item.get("bill_no_missing"):
+                seen_bills_in_batch.add(b_no)
 
-            if b_basis in ["AVERAGE", "PROVISIONAL"]:
-                clean_payload = {k: v for k, v in bill_dict.items() if not isinstance(v, (bytes, bytearray))}
+            clean_payload = {k: v for k, v in bill_dict.items() if not isinstance(v, (bytes, bytearray))}
+            missing_bill_fields = []
+            if item.get("bill_no_missing") or not b_no or b_no in ("—", "-"):
+                missing_bill_fields.append("Bill Number missing")
+            if not ac_no or ac_no in ("—", "-", "UNKNOWN"):
+                missing_bill_fields.append("Consumer A/C No. missing")
+            if not b_mo or b_mo in ("—", "-", "UNKNOWN"):
+                missing_bill_fields.append("Bill Month missing")
+            if amt <= 0:
+                missing_bill_fields.append("Payable Amount <= 0")
+
+            if missing_bill_fields:
+                reason_str = f"Incomplete bill extraction: {', '.join(missing_bill_fields)}"
                 rev_res = save_to_review_queue({
+                    "item_kind": "BILL",
+                    "bill_number": "" if item.get("bill_no_missing") else b_no,
+                    "consumer_account_no": "" if ac_no in ("—", "-") else ac_no,
+                    "bill_month": "" if b_mo in ("—", "-") else b_mo,
+                    "bill_basis": b_basis,
+                    "amount": amt,
+                    "exception_reason": reason_str,
+                    "hold_reason_code": "BILL_INCOMPLETE_HOLD",
+                    "source_filename": fname,
+                    "raw_payload": clean_payload,
+                }, prevent_duplicates=False)
+                stats["review"] += 1
+                return {
+                    "file": fname,
+                    "kind": "Bill",
+                    "item_kind": "BILL",
+                    "consumer": ac_no,
+                    "month": b_mo,
+                    "identifier": b_no,
+                    "candidate_id": rev_res.get("candidate_id"),
+                    "detail": f"HOLD · {reason_str}",
+                    "amount": amt,
+                    "result": "REVIEW",
+                    "payload": bill_dict,
+                }
+            elif b_basis in ["AVERAGE", "PROVISIONAL"]:
+                rev_res = save_to_review_queue({
+                    "item_kind": "BILL",
                     "bill_number": b_no,
                     "consumer_account_no": ac_no,
                     "bill_month": b_mo,
@@ -353,8 +511,10 @@ def _process_candidate(
                 return {
                     "file": fname,
                     "kind": "Bill",
+                    "item_kind": "BILL",
                     "consumer": ac_no,
                     "month": b_mo,
+                    "identifier": b_no,
                     "candidate_id": rev_res.get("candidate_id"),
                     "detail": f"{b_basis} · {b_no} Held in Review Queue",
                     "amount": amt,
@@ -363,8 +523,8 @@ def _process_candidate(
                 }
             elif not v_res.get("is_valid", False) and v_res.get("audit_status") != "VERIFIED ✓":
                 mismatch_reason = v_res.get("mismatch_reason") or "Formula calculation mismatch"
-                clean_payload = {k: v for k, v in bill_dict.items() if not isinstance(v, (bytes, bytearray))}
                 rev_res = save_to_review_queue({
+                    "item_kind": "BILL",
                     "bill_number": b_no,
                     "consumer_account_no": ac_no,
                     "bill_month": b_mo,
@@ -379,8 +539,10 @@ def _process_candidate(
                 return {
                     "file": fname,
                     "kind": "Bill",
+                    "item_kind": "BILL",
                     "consumer": ac_no,
                     "month": b_mo,
+                    "identifier": b_no,
                     "candidate_id": rev_res.get("candidate_id"),
                     "detail": f"MISMATCH · {b_no} Held in Review Queue",
                     "amount": amt,
@@ -388,12 +550,42 @@ def _process_candidate(
                     "payload": bill_dict,
                 }
             else:
-                save_energy_bill(bill_dict, v_res, prevent_duplicates=False)
+                save_res = save_energy_bill(bill_dict, v_res, prevent_duplicates=False)
+                if save_res.get("status") != "SUCCESS":
+                    err_detail = save_res.get("cloud_error") or save_res.get("error") or "Failed to post bill to Supabase"
+                    rev_res = save_to_review_queue({
+                        "item_kind": "BILL",
+                        "bill_number": b_no,
+                        "consumer_account_no": ac_no,
+                        "bill_month": b_mo,
+                        "bill_basis": b_basis,
+                        "amount": amt,
+                        "exception_reason": f"DB post hold: {err_detail}",
+                        "hold_reason_code": "DB_POST_FAILED",
+                        "source_filename": fname,
+                        "raw_payload": clean_payload,
+                    }, prevent_duplicates=False)
+                    stats["review"] += 1
+                    return {
+                        "file": fname,
+                        "kind": "Bill",
+                        "item_kind": "BILL",
+                        "consumer": ac_no,
+                        "month": b_mo,
+                        "identifier": b_no,
+                        "candidate_id": rev_res.get("candidate_id"),
+                        "detail": f"HOLD · Bill not posted ({err_detail})",
+                        "amount": amt,
+                        "result": "REVIEW",
+                        "payload": bill_dict,
+                    }
+
                 log_audit_event("AUTO_POSTED", f"Bill {b_no} verified and posted", "BILL", b_no, "POSTED")
                 stats["verified"] += 1
                 return {
                     "file": fname,
                     "kind": "Bill",
+                    "item_kind": "BILL",
                     "consumer": ac_no,
                     "month": b_mo,
                     "detail": f"ACTUAL · {b_no} Verified & Posted",
@@ -606,12 +798,15 @@ def _enrich_review_item_for_api(row: dict[str, Any]) -> dict[str, Any]:
         "cal_current_total", "diff_current_total",
     }
     text_keys = {
-        "bill_number", "consumer_account_no", "toll_plaza_id", "bill_type", "consumer_scope",
+        "item_kind", "bill_number", "receipt_no", "consumer_account_no", "consumer_no",
+        "account_no", "consumer_name", "toll_plaza_id", "bill_type", "consumer_scope",
         "bill_month", "bill_period", "bill_days", "bill_basis", "bill_issue_date", "due_date",
         "rebate_date", "tariff_category", "tariff_type", "division", "sub_division", "section",
-        "meter_sl_no", "contract_demand", "source_filename", "verification_status",
-        "edited_by", "edit_notes",
+        "meter_sl_no", "contract_demand", "payment_type", "collections_date", "transaction_id",
+        "category", "source_filename", "verification_status", "edited_by", "edit_notes",
     }
+    if "amount_paid" not in numeric_keys:
+        numeric_keys = set(numeric_keys) | {"amount_paid"}
 
     enriched = dict(row)
     for k in text_keys:
@@ -694,6 +889,12 @@ def reject_review_candidate(candidate_id: str, payload: RejectCandidatePayload |
     p = payload or RejectCandidatePayload()
     res = move_to_rejected_bucket(candidate_id, reason=p.reason, rejected_by=p.rejected_by, notes=p.notes)
     return res
+
+
+@router.get("/unposted-archive")
+def get_unposted_archive(limit: int = 200):
+    items = get_unposted_extraction_archive(limit=limit)
+    return {"count": len(items), "items": items}
 
 
 @router.get("/rejected-bucket")

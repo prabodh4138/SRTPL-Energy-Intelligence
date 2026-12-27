@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Calculator,
   CheckCircle2,
+  CreditCard,
   Save,
   Send,
   X,
@@ -40,8 +41,42 @@ const toNum = (v: any): number => {
 const fmtRs = (n: number) =>
   `₹${(Number.isFinite(n) ? n : 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+const detectItemKind = (item: ReviewQueueItem): 'BILL' | 'RECEIPT' => {
+  const raw = (item.raw_payload && typeof item.raw_payload === 'object' ? item.raw_payload : {}) as Record<string, any>;
+  const k = String(item.item_kind || raw.item_kind || '').toUpperCase();
+  if (k === 'RECEIPT') return 'RECEIPT';
+  if (k === 'BILL') return 'BILL';
+  if ((item.receipt_no || raw['Receipt No']) && !item.bill_number && !raw['Bill Number']) return 'RECEIPT';
+  return 'BILL';
+};
+
 const buildInitialForm = (item: ReviewQueueItem): Record<string, any> => {
   const raw = (item.raw_payload && typeof item.raw_payload === 'object' ? item.raw_payload : {}) as Record<string, any>;
+  const itemKind = detectItemKind(item);
+
+  if (itemKind === 'RECEIPT') {
+    const amtPaid = toNum(pickVal(item, raw, ['amount_paid', 'Amount Paid', 'amount'], 0));
+    const cno = String(
+      pickVal(item, raw, ['consumer_no', 'Consumer No', 'consumer_account_no', 'account_no', 'Account NO'], ''),
+    );
+    return {
+      item_kind: 'RECEIPT',
+      receipt_no: String(pickVal(item, raw, ['receipt_no', 'Receipt No'], '')),
+      consumer_no: cno,
+      consumer_account_no: cno,
+      account_no: String(pickVal(item, raw, ['account_no', 'Account NO', 'consumer_no'], cno)),
+      consumer_name: String(pickVal(item, raw, ['consumer_name', 'Consumer Name'], 'SRTPL')),
+      bill_month: String(pickVal(item, raw, ['bill_month', 'Bill Month'], '')),
+      collections_date: String(pickVal(item, raw, ['collections_date', 'Collections Date'], '')),
+      amount_paid: amtPaid,
+      payment_type: String(pickVal(item, raw, ['payment_type', 'Payment Type', 'payment_mode'], 'ONLINE')).toUpperCase(),
+      transaction_id: String(pickVal(item, raw, ['transaction_id', 'Transaction ID'], '')),
+      category: String(pickVal(item, raw, ['category', 'Category'], 'PUBLIC LIGHT')),
+      edited_by: String(pickVal(item, raw, ['edited_by'], 'admin@srtpl.com')),
+      edit_notes: String(pickVal(item, raw, ['edit_notes'], '')),
+    };
+  }
+
   const slabNormal = toNum(pickVal(item, raw, ['slab_normal_kwh', 'Slab Normal - KWH', 'Slab 1 - KWH'], 0));
   const slabPeak = toNum(pickVal(item, raw, ['slab_peak_kwh', 'Slab Peak - KWH'], 0));
   const slabSolar = toNum(pickVal(item, raw, ['slab_solar_kwh', 'Slab Solar - KWH'], 0));
@@ -83,6 +118,7 @@ const buildInitialForm = (item: ReviewQueueItem): Record<string, any> => {
   );
 
   return {
+    item_kind: 'BILL',
     bill_number: String(pickVal(item, raw, ['bill_number', 'Bill Number'], '')),
     consumer_account_no: String(pickVal(item, raw, ['consumer_account_no', 'Consumer A/c No.'], '')),
     toll_plaza_id: String(pickVal(item, raw, ['toll_plaza_id', 'Toll Plaza ID'], 'TP01')).toUpperCase(),
@@ -150,6 +186,8 @@ export const ReviewEditPostModal: React.FC<ReviewEditPostModalProps> = ({
       setSubmitting(null);
     }
   }, [item]);
+
+  const itemKind = item ? detectItemKind(item) : 'BILL';
 
   const liveAudit = useMemo(() => {
     const ec = toNum(form.energy_charges);
@@ -249,6 +287,28 @@ export const ReviewEditPostModal: React.FC<ReviewEditPostModalProps> = ({
   };
 
   const buildPayload = (): Record<string, any> => {
+    if (itemKind === 'RECEIPT') {
+      const amt = Number(toNum(form.amount_paid).toFixed(2));
+      const cno = String(form.consumer_no || form.consumer_account_no || '').trim();
+      return {
+        item_kind: 'RECEIPT',
+        receipt_no: String(form.receipt_no || '').trim(),
+        consumer_no: cno,
+        consumer_account_no: cno,
+        account_no: String(form.account_no || cno).trim() || cno,
+        consumer_name: String(form.consumer_name || 'SRTPL').trim(),
+        bill_month: String(form.bill_month || '').trim(),
+        collections_date: String(form.collections_date || '').trim(),
+        amount_paid: amt,
+        amount: amt,
+        payment_type: String(form.payment_type || 'ONLINE').trim().toUpperCase(),
+        transaction_id: String(form.transaction_id || '').trim(),
+        category: String(form.category || 'PUBLIC LIGHT').trim(),
+        edited_by: String(form.edited_by || 'admin@srtpl.com').trim() || 'admin@srtpl.com',
+        edit_notes: String(form.edit_notes || '').trim(),
+      };
+    }
+
     const numericFields = [
       'sanctioned_load_kw', 'security_deposit', 'md', 'md_kw', 'md_kva',
       'cuml_md_kw', 'cuml_md_kva', 'slab_normal_kwh', 'slab_peak_kwh', 'slab_solar_kwh',
@@ -258,7 +318,7 @@ export const ReviewEditPostModal: React.FC<ReviewEditPostModalProps> = ({
       'net_payable_amount_before_rbt_dt_rs', 'net_payable_amount_after_rbt_dt_rs',
       'total_amount_payable',
     ];
-    const out: Record<string, any> = { ...form };
+    const out: Record<string, any> = { ...form, item_kind: 'BILL' };
     for (const k of numericFields) {
       out[k] = Number(toNum(out[k]).toFixed(2));
     }
@@ -279,34 +339,50 @@ export const ReviewEditPostModal: React.FC<ReviewEditPostModalProps> = ({
   const handleAction = async (mode: 'save' | 'post') => {
     setErrorMsg(null);
     const payload = buildPayload();
-    if (!payload.bill_number) {
-      setErrorMsg('Bill Number is required.');
-      return;
-    }
-    if (!payload.consumer_account_no) {
-      setErrorMsg('Consumer Account No. is required.');
-      return;
-    }
-    if (!payload.bill_month) {
-      setErrorMsg('Bill Month is required (e.g. 08/2026).');
-      return;
+    if (itemKind === 'RECEIPT') {
+      if (!payload.receipt_no) {
+        setErrorMsg('Receipt Number is required.');
+        return;
+      }
+      if (!payload.consumer_no) {
+        setErrorMsg('Consumer Account No. is required.');
+        return;
+      }
+      if ((payload.amount_paid || 0) <= 0) {
+        setErrorMsg('Amount Paid must be greater than zero.');
+        return;
+      }
+    } else {
+      if (!payload.bill_number) {
+        setErrorMsg('Bill Number is required.');
+        return;
+      }
+      if (!payload.consumer_account_no) {
+        setErrorMsg('Consumer Account No. is required.');
+        return;
+      }
+      if (!payload.bill_month) {
+        setErrorMsg('Bill Month is required (e.g. 08/2026).');
+        return;
+      }
     }
 
+    const docLabel = itemKind === 'RECEIPT' ? `Receipt #${payload.receipt_no}` : `Bill #${payload.bill_number}`;
     setSubmitting(mode);
     try {
       if (mode === 'save') {
         await api.updateReviewCandidate(item.candidate_id, payload);
-        await onCompleted('saved', `Saved changes for held Bill #${payload.bill_number} in Review Queue.`);
+        await onCompleted('saved', `Saved changes for held ${docLabel} in Review Queue.`);
       } else {
         await api.postReviewCandidate(item.candidate_id, {
           ...payload,
           edit_notes: payload.edit_notes || 'Edited & verified by Admin via Review Queue',
         });
-        await onCompleted('posted', `Verified and posted Bill #${payload.bill_number} to official register.`);
+        await onCompleted('posted', `Verified and posted ${docLabel} to permanent register.`);
       }
       onClose();
     } catch (err: any) {
-      setErrorMsg(err?.message || `Failed to ${mode === 'save' ? 'save changes' : 'verify and post bill'}.`);
+      setErrorMsg(err?.message || `Failed to ${mode === 'save' ? 'save changes' : 'verify and post'}.`);
     } finally {
       setSubmitting(null);
     }
@@ -319,8 +395,14 @@ export const ReviewEditPostModal: React.FC<ReviewEditPostModalProps> = ({
         <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3.5">
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                Hold &amp; Review Resolution
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border ${
+                  itemKind === 'RECEIPT'
+                    ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                }`}
+              >
+                {itemKind === 'RECEIPT' ? 'Hold & Review · Receipt' : 'Hold & Review · Energy Bill'}
               </span>
               {item.hold_reason_code && (
                 <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">
@@ -333,12 +415,13 @@ export const ReviewEditPostModal: React.FC<ReviewEditPostModalProps> = ({
                 </span>
               )}
             </div>
-            <h3 className="text-base sm:text-lg font-black text-slate-100 mt-1.5">
-              Edit &amp; Post Held Bill #{form.bill_number || item.bill_number}
+            <h3 className="text-base sm:text-lg font-black text-slate-100 mt-1.5 flex items-center gap-2">
+              {itemKind === 'RECEIPT' && <CreditCard className="w-4 h-4 text-indigo-400" />}
+              {itemKind === 'RECEIPT'
+                ? `Edit & Post Held Receipt #${form.receipt_no || item.receipt_no || item.bill_number || 'NEW'}`
+                : `Edit & Post Held Bill #${form.bill_number || item.bill_number || 'NEW'}`}
             </h3>
-            <p className="text-[11px] text-slate-400 font-mono">
-              Candidate ID: {item.candidate_id}
-            </p>
+            <p className="text-[11px] text-slate-400 font-mono">Candidate ID: {item.candidate_id}</p>
           </div>
           <button
             type="button"
@@ -350,75 +433,17 @@ export const ReviewEditPostModal: React.FC<ReviewEditPostModalProps> = ({
           </button>
         </div>
 
-        {/* Exception Reason & Live Formula Verification */}
-        <div className="space-y-3">
-          <div className="p-3.5 rounded-2xl bg-amber-950/25 border border-amber-500/30 flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <div className="flex-1">
-              <div className="text-[11px] font-bold uppercase text-amber-300">Hold / Exception Details</div>
-              <div className="text-xs text-slate-200 mt-0.5">
-                {item.exception_reason || item.mismatch_reason || 'Held for admin verification and adjustment.'}
-              </div>
-              {item.tariff_rules && (
-                <div className="text-[11px] text-slate-400 mt-1 font-mono">{item.tariff_rules}</div>
-              )}
+        {/* Hold Banner */}
+        <div className="p-3.5 rounded-2xl bg-amber-950/25 border border-amber-500/30 flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="flex-1">
+            <div className="text-[11px] font-bold uppercase text-amber-300">Hold / Exception Details</div>
+            <div className="text-xs text-slate-200 mt-0.5">
+              {item.exception_reason || item.mismatch_reason || 'Held for admin verification and adjustment.'}
             </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <div className="p-3 rounded-2xl bg-slate-950/60 border border-slate-800">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] uppercase text-slate-400 font-semibold">1. Energy Charges</span>
-                <span
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                    liveAudit.matchEc
-                      ? 'bg-emerald-500/15 text-emerald-400'
-                      : 'bg-amber-500/15 text-amber-300'
-                  }`}
-                >
-                  {liveAudit.matchEc ? 'MATCH ✓' : `Δ ${fmtRs(liveAudit.diffEc)}`}
-                </span>
-              </div>
-              <div className="font-mono text-slate-200 mt-1">
-                Entered: {fmtRs(liveAudit.ec)} · Audited: {fmtRs(liveAudit.serverCalEc)}
-              </div>
-            </div>
-
-            <div className="p-3 rounded-2xl bg-slate-950/60 border border-slate-800">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] uppercase text-slate-400 font-semibold">2. Electricity Charge (i)</span>
-                <span
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                    liveAudit.matchElec
-                      ? 'bg-emerald-500/15 text-emerald-400'
-                      : 'bg-amber-500/15 text-amber-300'
-                  }`}
-                >
-                  {liveAudit.matchElec ? 'MATCH ✓' : `Δ ${fmtRs(liveAudit.diffElec)}`}
-                </span>
-              </div>
-              <div className="font-mono text-slate-200 mt-1">
-                Entered: {fmtRs(liveAudit.extElec)} · Cal: {fmtRs(liveAudit.calElec)}
-              </div>
-            </div>
-
-            <div className="p-3 rounded-2xl bg-slate-950/60 border border-slate-800">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] uppercase text-slate-400 font-semibold">3. Current Total (o)</span>
-                <span
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                    liveAudit.matchCurr
-                      ? 'bg-emerald-500/15 text-emerald-400'
-                      : 'bg-amber-500/15 text-amber-300'
-                  }`}
-                >
-                  {liveAudit.matchCurr ? 'MATCH ✓' : `Δ ${fmtRs(liveAudit.diffCurr)}`}
-                </span>
-              </div>
-              <div className="font-mono text-slate-200 mt-1">
-                Entered: {fmtRs(liveAudit.extCurr)} · Cal: {fmtRs(liveAudit.calCurrFromComponents)}
-              </div>
-            </div>
+            {itemKind === 'BILL' && item.tariff_rules && (
+              <div className="text-[11px] text-slate-400 mt-1 font-mono">{item.tariff_rules}</div>
+            )}
           </div>
         </div>
 
@@ -428,347 +453,523 @@ export const ReviewEditPostModal: React.FC<ReviewEditPostModalProps> = ({
           </div>
         )}
 
-        {/* Section 1: Identity & Mapping */}
-        <div className="space-y-2.5">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
-            Bill Identity, Consumer &amp; Classification
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 md:grid-cols-4 gap-3">
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Bill Number *</label>
-              <input
-                value={form.bill_number || ''}
-                onChange={(e) => setField('bill_number', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Consumer A/C No. *</label>
-              <input
-                list="review-edit-consumer-list"
-                value={form.consumer_account_no || ''}
-                onChange={(e) => {
-                  const ac = e.target.value;
-                  const match = consumers.find((c) => String(c.consumer_account_no || '').trim() === ac.trim());
-                  setForm((prev) => ({
-                    ...prev,
-                    consumer_account_no: ac,
-                    ...(match
-                      ? {
-                          toll_plaza_id: match.toll_plaza_id || prev.toll_plaza_id,
-                          bill_type: match.bill_type || prev.bill_type,
-                          consumer_scope: match.consumer_scope || prev.consumer_scope,
-                        }
-                      : {}),
-                  }));
-                }}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-              <datalist id="review-edit-consumer-list">
-                {consumers.map((c) => (
-                  <option key={c.consumer_account_no} value={c.consumer_account_no}>
-                    {c.toll_plaza_id} · {c.bill_type} · {c.location}
-                  </option>
-                ))}
-              </datalist>
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Bill Month (MM/YYYY) *</label>
-              <input
-                value={form.bill_month || ''}
-                onChange={(e) => setField('bill_month', e.target.value)}
-                placeholder="08/2026"
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Bill Basis</label>
-              <select
-                value={form.bill_basis || 'ACTUAL'}
-                onChange={(e) => setField('bill_basis', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
-              >
-                <option value="ACTUAL">ACTUAL</option>
-                <option value="PROVISIONAL">PROVISIONAL</option>
-                <option value="AVERAGE">AVERAGE</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Toll Plaza</label>
-              <select
-                value={form.toll_plaza_id || 'TP01'}
-                onChange={(e) => setField('toll_plaza_id', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
-              >
-                <option value="TP01">TP01</option>
-                <option value="TP02">TP02</option>
-                <option value="TP03">TP03</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Feeder Type</label>
-              <select
-                value={form.bill_type || 'LT'}
-                onChange={(e) => setField('bill_type', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
-              >
-                <option value="HT">HT</option>
-                <option value="LT">LT</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Consumer Scope</label>
-              <select
-                value={form.consumer_scope || 'HIGHWAY'}
-                onChange={(e) => setField('consumer_scope', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
-              >
-                <option value="PLAZA">PLAZA</option>
-                <option value="HIGHWAY">HIGHWAY</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Meter Sl. No.</label>
-              <input
-                value={form.meter_sl_no || ''}
-                onChange={(e) => setField('meter_sl_no', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Tariff Category</label>
-              <input
-                value={form.tariff_category || ''}
-                onChange={(e) => setField('tariff_category', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
-              />
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Contract Demand</label>
-              <input
-                value={form.contract_demand || ''}
-                onChange={(e) => setField('contract_demand', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Sanctioned Load (kW)</label>
-              <input
-                type="number"
-                step="0.01"
-                value={form.sanctioned_load_kw ?? 0}
-                onChange={(e) => setField('sanctioned_load_kw', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Security Deposit (₹)</label>
-              <input
-                type="number"
-                step="0.01"
-                value={form.security_deposit ?? 0}
-                onChange={(e) => setField('security_deposit', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Section 2: Units & Calculation Breakdown */}
-        <div className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
-              Units, Charges &amp; Rebate Calculation Fields
-            </span>
-            <button
-              type="button"
-              onClick={handleRecalculateTotals}
-              className="px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Calculator className="w-3.5 h-3.5" />
-              Auto-Recalculate Totals from Breakdown
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Slab Normal (kWh/kVAh)</label>
-              <input
-                type="number"
-                step="0.01"
-                value={form.slab_normal_kwh ?? 0}
-                onChange={(e) => handleSlabChange('slab_normal_kwh', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Slab Peak</label>
-              <input
-                type="number"
-                step="0.01"
-                value={form.slab_peak_kwh ?? 0}
-                onChange={(e) => handleSlabChange('slab_peak_kwh', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Slab Solar</label>
-              <input
-                type="number"
-                step="0.01"
-                value={form.slab_solar_kwh ?? 0}
-                onChange={(e) => handleSlabChange('slab_solar_kwh', e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">Total Billed Units</label>
-              <input
-                type="number"
-                step="0.01"
-                value={form.total_billed_kwh ?? 0}
-                onChange={(e) => handleTotalUnitsChange(e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-sky-300 font-mono font-bold"
-              />
-            </div>
-
-            {(
-              [
-                ['energy_charges', 'Energy Charges (a) (₹)'],
-                ['demand_charge', 'Demand / MMFC (₹)'],
-                ['tod_incentive', 'TOD Incentive (₹)'],
-                ['tod_surcharge', 'TOD Surcharge (₹)'],
-                ['electricity_charges', 'Electricity Charge (i) (₹)'],
-                ['electricity_duty', 'Electricity Duty (j) (₹)'],
-                ['meter_rent', 'Meter Rent (k) (₹)'],
-                ['customer_service_charge', 'Customer Service (l) (₹)'],
-                ['ebill_rebate', 'E-Bill Rebate (₹)'],
-                ['dps_rs', 'DPS Penalty (₹)'],
-                ['current_total', 'Current Total (o) (₹)'],
-                ['prompt_rebate', 'Prompt Rebate (₹)'],
-                ['net_payable_amount_before_rbt_dt_rs', 'Net Before Rebate (₹)'],
-                ['net_payable_amount_after_rbt_dt_rs', 'Net After Rebate (₹)'],
-                ['total_amount_payable', 'Total Amount Payable (₹) *'],
-              ] as [string, string][]
-            ).map(([field, label]) => (
-              <div key={field}>
-                <label className="block text-slate-400 mb-1 font-semibold">{label}</label>
+        {itemKind === 'RECEIPT' ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Receipt No. *</label>
                 <input
-                  type="number"
-                  step="0.01"
-                  value={form[field] ?? 0}
-                  onChange={(e) => setField(field, e.target.value)}
-                  className={`w-full bg-slate-800 border rounded-xl px-3 py-2 font-mono ${
-                    field === 'total_amount_payable'
-                      ? 'border-emerald-500/50 text-emerald-300 font-bold'
-                      : 'border-slate-700 text-slate-100'
-                  }`}
-                />
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Section 3: Dates, Demand & Location Metadata */}
-        <div className="space-y-2.5">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-            Dates, Division &amp; Demand Readings
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            {(
-              [
-                ['bill_issue_date', 'Bill Issue Date', 'DD/MM/YYYY'],
-                ['rebate_date', 'Rebate Date', 'DD/MM/YYYY'],
-                ['due_date', 'Due Date', 'DD/MM/YYYY'],
-                ['bill_period', 'Bill Period', 'e.g. 01/08 - 31/08'],
-                ['division', 'Division', 'SED'],
-                ['sub_division', 'Sub-Division', ''],
-                ['section', 'Section', ''],
-              ] as [string, string, string][]
-            ).map(([field, label, ph]) => (
-              <div key={field}>
-                <label className="block text-slate-400 mb-1 font-semibold">{label}</label>
-                <input
-                  value={form[field] || ''}
-                  onChange={(e) => setField(field, e.target.value)}
-                  placeholder={ph}
+                  value={form.receipt_no || ''}
+                  onChange={(e) => setField('receipt_no', e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
                 />
               </div>
-            ))}
-
-            <div>
-              <label className="block text-slate-400 mb-1 font-semibold">MD / MD-KVA</label>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Consumer A/C No. *</label>
                 <input
-                  type="number"
-                  step="0.01"
-                  value={form.md ?? 0}
-                  onChange={(e) => setField('md', e.target.value)}
-                  placeholder="MD"
-                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-slate-100 font-mono"
+                  list="review-edit-consumer-list"
+                  value={form.consumer_no || ''}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setForm((prev) => ({ ...prev, consumer_no: val, consumer_account_no: val, account_no: val }));
+                  }}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
                 />
+                <datalist id="review-edit-consumer-list">
+                  {consumers.map((c) => (
+                    <option key={c.consumer_account_no} value={c.consumer_account_no}>
+                      {c.toll_plaza_id} · {c.bill_type} · {c.location}
+                    </option>
+                  ))}
+                </datalist>
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Bill Month (MM/YYYY) *</label>
+                <input
+                  value={form.bill_month || ''}
+                  onChange={(e) => setField('bill_month', e.target.value)}
+                  placeholder="09/2026"
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Amount Paid (₹) *</label>
                 <input
                   type="number"
                   step="0.01"
-                  value={form.md_kva ?? 0}
-                  onChange={(e) => setField('md_kva', e.target.value)}
-                  placeholder="KVA"
-                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-slate-100 font-mono"
+                  value={form.amount_paid ?? 0}
+                  onChange={(e) => setField('amount_paid', e.target.value)}
+                  className="w-full bg-slate-800 border border-emerald-500/40 rounded-xl px-3 py-2 text-emerald-300 font-mono font-bold"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Payment Mode</label>
+                <select
+                  value={form.payment_type || 'ONLINE'}
+                  onChange={(e) => setField('payment_type', e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                >
+                  {['NEFT', 'RTGS', 'ONLINE', 'UPI', 'IMPS', 'CHEQUE', 'DD', 'CASH'].map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Collections Date</label>
+                <input
+                  value={form.collections_date || ''}
+                  onChange={(e) => setField('collections_date', e.target.value)}
+                  placeholder="DD/MM/YYYY"
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Transaction / UTR ID</label>
+                <input
+                  value={form.transaction_id || ''}
+                  onChange={(e) => setField('transaction_id', e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Consumer Name</label>
+                <input
+                  value={form.consumer_name || ''}
+                  onChange={(e) => setField('consumer_name', e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Category</label>
+                <input
+                  value={form.category || ''}
+                  onChange={(e) => setField('category', e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Edited By</label>
+                <input
+                  value={form.edited_by || 'admin@srtpl.com'}
+                  onChange={(e) => setField('edited_by', e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Admin Edit / Audit Notes</label>
+                <input
+                  value={form.edit_notes || ''}
+                  onChange={(e) => setField('edit_notes', e.target.value)}
+                  placeholder="Receipt correction note..."
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
                 />
               </div>
             </div>
           </div>
-        </div>
+        ) : (
+          <>
+            {/* Live Formula Verification */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="p-3 rounded-2xl bg-slate-950/60 border border-slate-800">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] uppercase text-slate-400 font-semibold">1. Energy Charges</span>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      liveAudit.matchEc ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {liveAudit.matchEc ? 'MATCH ✓' : `Δ ${fmtRs(liveAudit.diffEc)}`}
+                  </span>
+                </div>
+                <div className="font-mono text-slate-200 mt-1">
+                  Entered: {fmtRs(liveAudit.ec)} · Audited: {fmtRs(liveAudit.serverCalEc)}
+                </div>
+              </div>
 
-        {/* Section 4: Verification Status & Audit Notes */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-          <div>
-            <label className="block text-slate-400 mb-1 font-semibold">Posting Verification Status</label>
-            <select
-              value={form.verification_status || 'CORRECTED'}
-              onChange={(e) => setField('verification_status', e.target.value)}
-              className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
-            >
-              <option value="CORRECTED">CORRECTED (Edited &amp; Fixed)</option>
-              <option value="MANUALLY_VERIFIED">MANUALLY_VERIFIED (Admin Override)</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-slate-400 mb-1 font-semibold">Edited By</label>
-            <input
-              value={form.edited_by || 'admin@srtpl.com'}
-              onChange={(e) => setField('edited_by', e.target.value)}
-              className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
-            />
-          </div>
-          <div>
-            <label className="block text-slate-400 mb-1 font-semibold">Admin Edit / Audit Notes</label>
-            <input
-              value={form.edit_notes || ''}
-              onChange={(e) => setField('edit_notes', e.target.value)}
-              placeholder="Explain correction or override reason..."
-              className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
-            />
-          </div>
-        </div>
+              <div className="p-3 rounded-2xl bg-slate-950/60 border border-slate-800">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] uppercase text-slate-400 font-semibold">2. Electricity Charge (i)</span>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      liveAudit.matchElec ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {liveAudit.matchElec ? 'MATCH ✓' : `Δ ${fmtRs(liveAudit.diffElec)}`}
+                  </span>
+                </div>
+                <div className="font-mono text-slate-200 mt-1">
+                  Entered: {fmtRs(liveAudit.extElec)} · Cal: {fmtRs(liveAudit.calElec)}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-2xl bg-slate-950/60 border border-slate-800">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] uppercase text-slate-400 font-semibold">3. Current Total (o)</span>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      liveAudit.matchCurr ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {liveAudit.matchCurr ? 'MATCH ✓' : `Δ ${fmtRs(liveAudit.diffCurr)}`}
+                  </span>
+                </div>
+                <div className="font-mono text-slate-200 mt-1">
+                  Entered: {fmtRs(liveAudit.extCurr)} · Cal: {fmtRs(liveAudit.calCurrFromComponents)}
+                </div>
+              </div>
+            </div>
+
+            {/* Section 1: Identity & Mapping */}
+            <div className="space-y-2.5">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                Bill Identity, Consumer &amp; Classification
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 md:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Bill Number *</label>
+                  <input
+                    value={form.bill_number || ''}
+                    onChange={(e) => setField('bill_number', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Consumer A/C No. *</label>
+                  <input
+                    list="review-edit-consumer-list"
+                    value={form.consumer_account_no || ''}
+                    onChange={(e) => {
+                      const ac = e.target.value;
+                      const match = consumers.find((c) => String(c.consumer_account_no || '').trim() === ac.trim());
+                      setForm((prev) => ({
+                        ...prev,
+                        consumer_account_no: ac,
+                        ...(match
+                          ? {
+                              toll_plaza_id: match.toll_plaza_id || prev.toll_plaza_id,
+                              bill_type: match.bill_type || prev.bill_type,
+                              consumer_scope: match.consumer_scope || prev.consumer_scope,
+                            }
+                          : {}),
+                      }));
+                    }}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                  <datalist id="review-edit-consumer-list">
+                    {consumers.map((c) => (
+                      <option key={c.consumer_account_no} value={c.consumer_account_no}>
+                        {c.toll_plaza_id} · {c.bill_type} · {c.location}
+                      </option>
+                    ))}
+                  </datalist>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Bill Month (MM/YYYY) *</label>
+                  <input
+                    value={form.bill_month || ''}
+                    onChange={(e) => setField('bill_month', e.target.value)}
+                    placeholder="08/2026"
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Bill Basis</label>
+                  <select
+                    value={form.bill_basis || 'ACTUAL'}
+                    onChange={(e) => setField('bill_basis', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                  >
+                    <option value="ACTUAL">ACTUAL</option>
+                    <option value="PROVISIONAL">PROVISIONAL</option>
+                    <option value="AVERAGE">AVERAGE</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Toll Plaza</label>
+                  <select
+                    value={form.toll_plaza_id || 'TP01'}
+                    onChange={(e) => setField('toll_plaza_id', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                  >
+                    <option value="TP01">TP01</option>
+                    <option value="TP02">TP02</option>
+                    <option value="TP03">TP03</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Feeder Type</label>
+                  <select
+                    value={form.bill_type || 'LT'}
+                    onChange={(e) => setField('bill_type', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                  >
+                    <option value="HT">HT</option>
+                    <option value="LT">LT</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Consumer Scope</label>
+                  <select
+                    value={form.consumer_scope || 'HIGHWAY'}
+                    onChange={(e) => setField('consumer_scope', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                  >
+                    <option value="PLAZA">PLAZA</option>
+                    <option value="HIGHWAY">HIGHWAY</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Meter Sl. No.</label>
+                  <input
+                    value={form.meter_sl_no || ''}
+                    onChange={(e) => setField('meter_sl_no', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Tariff Category</label>
+                  <input
+                    value={form.tariff_category || ''}
+                    onChange={(e) => setField('tariff_category', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Contract Demand</label>
+                  <input
+                    value={form.contract_demand || ''}
+                    onChange={(e) => setField('contract_demand', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Sanctioned Load (kW)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.sanctioned_load_kw ?? 0}
+                    onChange={(e) => setField('sanctioned_load_kw', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Security Deposit (₹)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.security_deposit ?? 0}
+                    onChange={(e) => setField('security_deposit', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Section 2: Units & Calculation Breakdown */}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                  Units, Charges &amp; Rebate Calculation Fields
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRecalculateTotals}
+                  className="px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Calculator className="w-3.5 h-3.5" />
+                  Auto-Recalculate Totals from Breakdown
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Slab Normal (kWh/kVAh)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.slab_normal_kwh ?? 0}
+                    onChange={(e) => handleSlabChange('slab_normal_kwh', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Slab Peak</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.slab_peak_kwh ?? 0}
+                    onChange={(e) => handleSlabChange('slab_peak_kwh', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Slab Solar</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.slab_solar_kwh ?? 0}
+                    onChange={(e) => handleSlabChange('slab_solar_kwh', e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">Total Billed Units</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.total_billed_kwh ?? 0}
+                    onChange={(e) => handleTotalUnitsChange(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-sky-300 font-mono font-bold"
+                  />
+                </div>
+
+                {(
+                  [
+                    ['energy_charges', 'Energy Charges (a) (₹)'],
+                    ['demand_charge', 'Demand / MMFC (₹)'],
+                    ['tod_incentive', 'TOD Incentive (₹)'],
+                    ['tod_surcharge', 'TOD Surcharge (₹)'],
+                    ['electricity_charges', 'Electricity Charge (i) (₹)'],
+                    ['electricity_duty', 'Electricity Duty (j) (₹)'],
+                    ['meter_rent', 'Meter Rent (k) (₹)'],
+                    ['customer_service_charge', 'Customer Service (l) (₹)'],
+                    ['ebill_rebate', 'E-Bill Rebate (₹)'],
+                    ['dps_rs', 'DPS Penalty (₹)'],
+                    ['current_total', 'Current Total (o) (₹)'],
+                    ['prompt_rebate', 'Prompt Rebate (₹)'],
+                    ['net_payable_amount_before_rbt_dt_rs', 'Net Before Rebate (₹)'],
+                    ['net_payable_amount_after_rbt_dt_rs', 'Net After Rebate (₹)'],
+                    ['total_amount_payable', 'Total Amount Payable (₹) *'],
+                  ] as [string, string][]
+                ).map(([field, label]) => (
+                  <div key={field}>
+                    <label className="block text-slate-400 mb-1 font-semibold">{label}</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={form[field] ?? 0}
+                      onChange={(e) => setField(field, e.target.value)}
+                      className={`w-full bg-slate-800 border rounded-xl px-3 py-2 font-mono ${
+                        field === 'total_amount_payable'
+                          ? 'border-emerald-500/50 text-emerald-300 font-bold'
+                          : 'border-slate-700 text-slate-100'
+                      }`}
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Section 3: Dates, Demand & Location Metadata */}
+            <div className="space-y-2.5">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Dates, Division &amp; Demand Readings
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {(
+                  [
+                    ['bill_issue_date', 'Bill Issue Date', 'DD/MM/YYYY'],
+                    ['rebate_date', 'Rebate Date', 'DD/MM/YYYY'],
+                    ['due_date', 'Due Date', 'DD/MM/YYYY'],
+                    ['bill_period', 'Bill Period', 'e.g. 01/08 - 31/08'],
+                    ['division', 'Division', 'SED'],
+                    ['sub_division', 'Sub-Division', ''],
+                    ['section', 'Section', ''],
+                  ] as [string, string, string][]
+                ).map(([field, label, ph]) => (
+                  <div key={field}>
+                    <label className="block text-slate-400 mb-1 font-semibold">{label}</label>
+                    <input
+                      value={form[field] || ''}
+                      onChange={(e) => setField(field, e.target.value)}
+                      placeholder={ph}
+                      className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 font-mono"
+                    />
+                  </div>
+                ))}
+
+                <div>
+                  <label className="block text-slate-400 mb-1 font-semibold">MD / MD-KVA</label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={form.md ?? 0}
+                      onChange={(e) => setField('md', e.target.value)}
+                      placeholder="MD"
+                      className="w-full bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-slate-100 font-mono"
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={form.md_kva ?? 0}
+                      onChange={(e) => setField('md_kva', e.target.value)}
+                      placeholder="KVA"
+                      className="w-full bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-slate-100 font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 4: Verification Status & Audit Notes */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Posting Verification Status</label>
+                <select
+                  value={form.verification_status || 'CORRECTED'}
+                  onChange={(e) => setField('verification_status', e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                >
+                  <option value="CORRECTED">CORRECTED (Edited &amp; Fixed)</option>
+                  <option value="MANUALLY_VERIFIED">MANUALLY_VERIFIED (Admin Override)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Edited By</label>
+                <input
+                  value={form.edited_by || 'admin@srtpl.com'}
+                  onChange={(e) => setField('edited_by', e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1 font-semibold">Admin Edit / Audit Notes</label>
+                <input
+                  value={form.edit_notes || ''}
+                  onChange={(e) => setField('edit_notes', e.target.value)}
+                  placeholder="Explain correction or override reason..."
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-slate-100"
+                />
+              </div>
+            </div>
+          </>
+        )}
 
         {/* Footer Actions */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-800">
           <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            <span>You can save edits while held in review OR directly verify &amp; post to the Official Register.</span>
+            <span>
+              Save edits to update the Hold Queue in Supabase OR post directly to the permanent{' '}
+              {itemKind === 'RECEIPT' ? 'Payment Receipts' : 'Energy Bills'} table.
+            </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -795,7 +996,11 @@ export const ReviewEditPostModal: React.FC<ReviewEditPostModalProps> = ({
               className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
               <Send className="w-3.5 h-3.5" />
-              {submitting === 'post' ? 'Posting to Register...' : 'Verify & Post to Register'}
+              {submitting === 'post'
+                ? 'Posting...'
+                : itemKind === 'RECEIPT'
+                ? 'Verify & Post Receipt'
+                : 'Verify & Post Bill'}
             </button>
           </div>
         </div>

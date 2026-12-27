@@ -529,6 +529,37 @@ export const api = {
     const res = await fetchGetJson(buildUrl(`/reports/unbilled-consumers/${encodeURIComponent(month)}`));
     return res;
   },
+  getBilledUnpaidConsumers: async (filters?: {
+    bill_month?: string;
+    toll_plaza?: string;
+    bill_type?: string;
+    include_partial?: boolean;
+  }): Promise<{ count: number; items: any[] }> => {
+    const res = await fetchGetJson(
+      buildUrl('/reports/billed-unpaid-consumers', {
+        bill_month: filters?.bill_month || 'ALL',
+        toll_plaza: filters?.toll_plaza || 'ALL',
+        bill_type: filters?.bill_type || 'ALL',
+        include_partial: Boolean(filters?.include_partial),
+      })
+    );
+    return res;
+  },
+  downloadBilledUnpaidUrl: (
+    billMonth = 'ALL',
+    tollPlaza = 'ALL',
+    billType = 'ALL',
+    includePartial = false,
+    format: 'xlsx' | 'csv' = 'xlsx'
+  ) =>
+    buildUrl('/reports/billed-unpaid-consumers', {
+      bill_month: billMonth,
+      toll_plaza: tollPlaza,
+      bill_type: billType,
+      include_partial: includePartial,
+      format,
+    }),
+  getUnpostedArchive: (limit = 200) => fetchGetJson(buildUrl('/bills/unposted-archive', { limit })),
 
   // --- SRTPL Energy Bills & Receipts Analytics + Full CRUD APIs ---
   getBillAnalytics: async (
